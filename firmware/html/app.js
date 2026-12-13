@@ -18,7 +18,10 @@ const ADC_MAX = 4095;
 let ADC_REF_V = 3.3;
 let ADC_CHANNELS = 4;
 let HAS_ADJ_RAIL = false;
+let RAIL_MIN_V = 0.5;
+let RAIL_MAX_V = 5.15;
 let NUM_SAMPLES = 80000;
+let LAST_SYSINFO = null;
 
 // Registry of app window titles
 const APP_TITLES = Object.freeze({
@@ -278,9 +281,23 @@ function initTelemetry() {
     evtSource.addEventListener('sysinfo', (event) => {
         const data = parseJsonSafe(event.data, 'Sysinfo');
         if (!data) return;
+        LAST_SYSINFO = data;
         if (typeof data.adc_fs === 'number' && Number.isFinite(data.adc_fs)) ADC_REF_V = data.adc_fs;
         if (typeof data.adc_ch === 'number' && Number.isFinite(data.adc_ch)) ADC_CHANNELS = data.adc_ch;
         HAS_ADJ_RAIL = !!data.has_adj;
+        if (typeof data.rail_min === 'number' && Number.isFinite(data.rail_min) && data.rail_min > 0) {
+            RAIL_MIN_V = data.rail_min;
+        }
+        if (typeof data.rail_max === 'number' && Number.isFinite(data.rail_max) && data.rail_max > RAIL_MIN_V) {
+            RAIL_MAX_V = data.rail_max;
+        }
+        if (typeof data.logic_samples === 'number' && Number.isFinite(data.logic_samples) && data.logic_samples > 0) {
+            NUM_SAMPLES = data.logic_samples;
+        } else if (data.chip && data.chip.includes('RP2040')) {
+            NUM_SAMPLES = 20000;
+        } else {
+            NUM_SAMPLES = 80000;
+        }
 
         // Hide and disable A4 in the oscilloscope and logger
         if (ADC_CHANNELS < 4) {
@@ -442,7 +459,7 @@ launchers.forEach(button => {
         windowContent.removeAttribute('id');
 
         const initializer = APP_INITIALIZERS[appType];
-        if (initializer) initializer(windowContent);
+        const cleanupFn = initializer ? initializer(windowContent) : null;
 
         const tbItem = getOrCreateTaskbarItem(appType);
         const layout = getWindowLayout(appType);
@@ -472,6 +489,7 @@ launchers.forEach(button => {
                 tbItem.classList.remove('active'); 
             },
             onclose: function() {
+                if (typeof cleanupFn === 'function') cleanupFn();
                 openWindows[appType] = null;
                 tbItem.remove(); 
                 return false; 
@@ -539,11 +557,12 @@ function initUartTerminal(containerDOM) {
         outputContent.scrollTop = outputContent.scrollHeight;
     }
 
-    window.addEventListener('pico-uart-rx', (e) => {
+    const onUartRx = (e) => {
         if (document.body.contains(containerDOM)) {
             appendToTerminal(e.detail, 'rx');
         }
-    });
+    };
+    window.addEventListener('pico-uart-rx', onUartRx);
 
     cmdInput.addEventListener("keypress", (e) => {
         if (e.key === "Enter" && cmdInput.value) {
@@ -565,6 +584,10 @@ function initUartTerminal(containerDOM) {
         outputContent.innerHTML = '';
         currentRxNode = null;
     });
+
+    return () => {
+        window.removeEventListener('pico-uart-rx', onUartRx);
+    };
 }
 
 // GPIO control - the main pin controller
@@ -828,19 +851,23 @@ function initAboutWindow(containerDOM) {
 
     // Determine the correct pinout image based on hardware and load it once
     const pinoutImg = containerDOM.querySelector('#about-pinout-img');
-    
-    const sysInfoHandler = (e) => {
-        const info = e.detail || {};
-        
-        // Match the custom board name defined in board_config.h
+
+    const applyPinout = (info) => {
+        if (!info) return;
         if (info.board && info.board.includes('PicoLab')) {
             pinoutImg.src = 'pinout_picolab.webp';
         } else {
             pinoutImg.src = 'pinout_pico2.webp';
         }
-        
         pinoutImg.style.display = 'block';
-        
+    };
+
+    if (LAST_SYSINFO) {
+        applyPinout(LAST_SYSINFO);
+    }
+
+    const sysInfoHandler = (e) => {
+        applyPinout(e.detail || {});
         // Remove the listener so it doesn't trigger on subsequent sysinfo updates
         window.removeEventListener('pico-sysinfo', sysInfoHandler);
     };
@@ -870,6 +897,10 @@ function initAboutWindow(containerDOM) {
             document.head.appendChild(style);
         }
     });
+
+    return () => {
+        window.removeEventListener('pico-sysinfo', sysInfoHandler);
+    };
 }
 
 function initSystemSettings(containerDOM) {
@@ -908,8 +939,8 @@ function initSystemSettings(containerDOM) {
 // Power supply monitoring and control
 // Displays current draw on each rail and lets you configure the adjustable rail
 function initPowerSupply(containerDOM) {
-    const adjVoltageMin = 0.5;
-    let adjVoltageMax = 5.0;
+    let adjVoltageMin = RAIL_MIN_V;
+    let adjVoltageMax = RAIL_MAX_V;
 
     const controls = {
         five: containerDOM.querySelector('.power-control-card[data-output="5v"] .power-toggle'),
@@ -1206,39 +1237,37 @@ function initPowerSupply(containerDOM) {
         });
     }
 
+    let currentResizeObs = null;
     if (currentCanvas && currentCanvas.parentElement) {
-        new ResizeObserver(() => {
+        currentResizeObs = new ResizeObserver(() => {
             currentCanvas.width = currentCanvas.parentElement.clientWidth;
             currentCanvas.height = currentCanvas.parentElement.clientHeight;
             render();
-        }).observe(currentCanvas.parentElement);
+        });
+        currentResizeObs.observe(currentCanvas.parentElement);
     }
 
+    let voltageResizeObs = null;
     if (voltageCanvas && voltageCanvas.parentElement) {
-        new ResizeObserver(() => {
+        voltageResizeObs = new ResizeObserver(() => {
             voltageCanvas.width = voltageCanvas.parentElement.clientWidth;
             voltageCanvas.height = voltageCanvas.parentElement.clientHeight;
             render();
-        }).observe(voltageCanvas.parentElement);
+        });
+        voltageResizeObs.observe(voltageCanvas.parentElement);
     }
 
-    updateControlState();
-    render();
-    applyTelemetry();
-
-    window.addEventListener('pico-telemetry-update', () => {
-        applyTelemetry();
-    });
-
-    window.addEventListener('pico-sysinfo', (e) => {
-        const info = e.detail || {};
-        const fs = Number(info.adc_fs);
-        if (Number.isFinite(fs) && fs > 0) {
-            adjVoltageMax = fs;
-            if (voltageInput) {
-                voltageInput.min = String(adjVoltageMin);
-                voltageInput.max = String(adjVoltageMax);
-                const currentValue = parseFloat(voltageInput.value);
+    function applyRailLimits(info) {
+        if (!info) return;
+        const rMin = Number(info.rail_min);
+        const rMax = Number(info.rail_max);
+        if (Number.isFinite(rMin) && rMin > 0) adjVoltageMin = rMin;
+        if (Number.isFinite(rMax) && rMax > adjVoltageMin) adjVoltageMax = rMax;
+        if (voltageInput) {
+            voltageInput.min = String(adjVoltageMin);
+            voltageInput.max = String(adjVoltageMax);
+            const currentValue = parseFloat(voltageInput.value);
+            if (Number.isFinite(currentValue)) {
                 if (currentValue < adjVoltageMin) {
                     voltageInput.value = adjVoltageMin.toFixed(2);
                 } else if (currentValue > adjVoltageMax) {
@@ -1246,9 +1275,34 @@ function initPowerSupply(containerDOM) {
                 }
             }
         }
+    }
+
+    if (LAST_SYSINFO) applyRailLimits(LAST_SYSINFO);
+    updateControlState();
+    render();
+    applyTelemetry();
+
+    const onTelemetryUpdate = () => {
+        if (!document.body.contains(containerDOM)) return;
+        applyTelemetry();
+    };
+
+    const onSysInfo = (e) => {
+        if (!document.body.contains(containerDOM)) return;
+        applyRailLimits(e.detail || {});
         updateControlState();
         render();
-    });
+    };
+
+    window.addEventListener('pico-telemetry-update', onTelemetryUpdate);
+    window.addEventListener('pico-sysinfo', onSysInfo);
+
+    return () => {
+        window.removeEventListener('pico-telemetry-update', onTelemetryUpdate);
+        window.removeEventListener('pico-sysinfo', onSysInfo);
+        if (currentResizeObs) currentResizeObs.disconnect();
+        if (voltageResizeObs) voltageResizeObs.disconnect();
+    };
 }
 
 // Data logger - record and export analog/digital waveforms
@@ -1286,11 +1340,12 @@ function initLogger(containerDOM) {
         pinBtns: containerDOM.querySelectorAll('.pin-select-btn')
     };
 
-    new ResizeObserver(() => {
+    const resizeObs = new ResizeObserver(() => {
         canvas.width = canvas.parentElement.clientWidth;
         canvas.height = canvas.parentElement.clientHeight;
         requestAnimationFrame(render);
-    }).observe(canvas.parentElement);
+    });
+    resizeObs.observe(canvas.parentElement);
 
     const iconPlay = '<svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> <span>Run</span>';
     const iconStop = '<svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M6 6h12v12H6z"/></svg> <span>Stop</span>';
@@ -1352,12 +1407,12 @@ function initLogger(containerDOM) {
             };
             State.dataStore.push(entry);
             
-            // Auto-scroll the view to follow new samples
+            // Auto-scroll the view to follow new samples (using milliseconds, not pixels)
             const graphW = canvas.width - Config.margin.left - Config.margin.right;
             if (graphW > 0) {
-                const maxVisibleTime = State.view.minTime + (graphW / State.view.timeScale);
-                if (timestamp > maxVisibleTime - (graphW * 0.1)) {
-                    State.view.minTime = timestamp - graphW + (graphW * 0.1);
+                const visibleMs = graphW / State.view.timeScale;
+                if (timestamp > State.view.minTime + (visibleMs * 0.9)) {
+                    State.view.minTime = Math.max(0, timestamp - (visibleMs * 0.9));
                 }
             }
             render();
@@ -1597,10 +1652,11 @@ function initLogger(containerDOM) {
         canvas.style.cursor = 'grabbing'; 
     });
     
-    window.addEventListener('mouseup', () => { 
+    const onMouseUp = () => { 
         State.interaction.isDragging = false; 
         canvas.style.cursor = 'crosshair'; 
-    });
+    };
+    window.addEventListener('mouseup', onMouseUp);
     
     canvas.addEventListener('mousemove', e => {
         const rect = canvas.getBoundingClientRect();
@@ -1651,11 +1707,21 @@ function initLogger(containerDOM) {
             csv += row.join(delimiter) + "\n";
         });
         const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
         const a = document.createElement('a'); 
-        a.href = URL.createObjectURL(blob); 
+        a.href = url; 
         a.download = `datalog_${Date.now()}.csv`;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
+
+    return () => {
+        clearInterval(State.intervalId);
+        State.intervalId = null;
+        State.isRecording = false;
+        window.removeEventListener('mouseup', onMouseUp);
+        resizeObs.disconnect();
+    };
 }
 
 // Oscilloscope app - triggered capture with configurable timebase
@@ -1695,11 +1761,12 @@ function initScope(containerDOM) {
     });
 
     // Auto-resize canvas to match container layout changes
-    new ResizeObserver(() => {
+    const scopeResizeObs = new ResizeObserver(() => {
         canvas.width = canvas.parentElement.clientWidth;
         canvas.height = canvas.parentElement.clientHeight;
         forceRedraw();
-    }).observe(canvas.parentElement);
+    });
+    scopeResizeObs.observe(canvas.parentElement);
 
     // Packages current UI settings and sends them to the Pico backend
     function sendScopeConfig(runState) {
@@ -1758,60 +1825,63 @@ function initScope(containerDOM) {
         visualTimebaseMs = frameTimebaseMs;
         xOffsetMs = -(visualTimebaseMs * 5);
         forceRedraw();
-        sendScopeConfig(isRunning ? 1 : 0);
     });
-            
-    window.addEventListener("pico-telemetry-update", () => {
-        // This is a passive hook to ensure components remain active
-    });
+
+    const onScopeEvent = function(event) {
+        if (!document.body.contains(containerDOM)) return;
+        
+        const data = parseJsonSafe(event.data, 'Scope');
+        if (!data || typeof data.data !== 'string') return;
+        const rawSamples = base64ToUint16Array(data.data);
+        const mode = containerDOM.querySelector('.mode-selector .active').getAttribute('data-mode');
+        const captureTimebaseMs = Number(data.tb);
+        const prevFrameTb = frameTimebaseMs;
+        frameTimebaseMs = Number.isFinite(captureTimebaseMs) && captureTimebaseMs > 0
+            ? captureTimebaseMs
+            : parseFloat(containerDOM.querySelector('.timebase').value);
+        // Only reset visual zoom/pan when hardware timebase changes or on first frame
+        if (lastFrameActive.length === 0 || Math.abs(frameTimebaseMs - prevFrameTb) > 1e-6) {
+            visualTimebaseMs = frameTimebaseMs;
+            xOffsetMs = -(visualTimebaseMs * 5);
+        }
+        
+        const activeChannels = [];
+        // Extract which channels are enabled from the mask bitmask
+        if (data.mask & 1) activeChannels.push(0);
+        if (data.mask & 2) activeChannels.push(1);
+        if (data.mask & 4) activeChannels.push(2);
+        if (data.mask & 8) activeChannels.push(3);
+        if (activeChannels.length === 0) return;
+
+        const ptsPerCh = Math.floor(rawSamples.length / activeChannels.length);
+        const chSamples = {};
+        
+        // Initialize typed arrays for deinterleaved data
+        activeChannels.forEach(ch => chSamples[ch] = new Uint16Array(ptsPerCh));
+
+        // Unpack interleaved data: [A1, A2, A3, A4, A1, A2, ...]
+        for (let i = 0; i < ptsPerCh; i++) {
+            activeChannels.forEach((ch, idx) => {
+                chSamples[ch][i] = rawSamples[i * activeChannels.length + idx];
+            });
+        }
+
+        lastFrameSamples = chSamples;
+        lastFrameActive = activeChannels;
+
+        forceRedraw();
+
+        // Automatically stop if single-shot mode fired
+        if (isRunning && mode === 'single') {
+            isRunning = false;
+            btnRunStop.classList.replace('running', 'stopped');
+            btnRunStop.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run';
+        }
+    };
 
     if (evtSource) {
         // Handle incoming SSE payload containing new waveform data
-        evtSource.addEventListener("scope", function(event) {
-            if (!document.body.contains(containerDOM)) return;
-            
-            const data = JSON.parse(event.data);
-            const rawSamples = base64ToUint16Array(data.data);
-            const mode = containerDOM.querySelector('.mode-selector .active').getAttribute('data-mode');
-            const captureTimebaseMs = Number(data.tb);
-            frameTimebaseMs = Number.isFinite(captureTimebaseMs) && captureTimebaseMs > 0
-                ? captureTimebaseMs
-                : parseFloat(containerDOM.querySelector('.timebase').value);
-            visualTimebaseMs = frameTimebaseMs;
-            xOffsetMs = -(visualTimebaseMs * 5);
-            
-            const activeChannels = [];
-            // Extract which channels are enabled from the mask bitmask
-            if (data.mask & 1) activeChannels.push(0);
-            if (data.mask & 2) activeChannels.push(1);
-            if (data.mask & 4) activeChannels.push(2);
-            if (data.mask & 8) activeChannels.push(3);
-
-            const ptsPerCh = rawSamples.length / activeChannels.length;
-            const chSamples = {};
-            
-            // Initialize typed arrays for deinterleaved data
-            activeChannels.forEach(ch => chSamples[ch] = new Uint16Array(ptsPerCh));
-
-            // Unpack interleaved data: [A1, A2, A3, A4, A1, A2, ...]
-            for(let i = 0; i < ptsPerCh; i++) {
-                activeChannels.forEach((ch, idx) => {
-                    chSamples[ch][i] = rawSamples[i * activeChannels.length + idx];
-                });
-            }
-
-            lastFrameSamples = chSamples;
-            lastFrameActive = activeChannels;
-
-            forceRedraw();
-
-            // Automatically stop if single-shot mode fired
-            if (isRunning && mode === 'single') {
-                isRunning = false;
-                btnRunStop.classList.replace('running', 'stopped');
-                btnRunStop.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run';
-            }
-        });
+        evtSource.addEventListener("scope", onScopeEvent);
     }
 
     let isDragging = false;
@@ -1824,13 +1894,13 @@ function initScope(containerDOM) {
         canvas.style.cursor = 'grabbing';
     });
 
-    window.addEventListener('mouseup', () => {
+    const onScopeMouseUp = () => {
         if (isDragging) {
             isDragging = false;
             canvas.style.cursor = 'crosshair';
-            sendScopeConfig(isRunning ? 1 : 0);
         }
-    });
+    };
+    window.addEventListener('mouseup', onScopeMouseUp);
 
     // Handle mouse wheel zoom
     canvas.addEventListener('wheel', (e) => {
@@ -2240,6 +2310,17 @@ function initScope(containerDOM) {
             sendScopeConfig(isRunning ? 1 : 0);
         });
     });
+
+    return () => {
+        if (configTimeout) clearTimeout(configTimeout);
+        if (isRunning) {
+            isRunning = false;
+            fetch('/scope?run=0').catch(() => {});
+        }
+        if (evtSource) evtSource.removeEventListener("scope", onScopeEvent);
+        window.removeEventListener('mouseup', onScopeMouseUp);
+        scopeResizeObs.disconnect();
+    };
 }
 
 // Logic Analyzer app - captures GPIO state transitions at high speed
@@ -2271,7 +2352,8 @@ function initLogicAnalyzer(containerDOM) {
     };
 
     function decoderSelect(name) {
-        return decoderMenu.querySelector(`.decoder-${name}`);
+        const className = name === 'spiMode' ? 'spi-mode' : name;
+        return decoderMenu.querySelector(`.decoder-${className}`);
     }
 
     function syncDecoderMenu() {
@@ -2287,7 +2369,8 @@ function initLogicAnalyzer(containerDOM) {
     });
 
     decoderMenu.addEventListener('click', event => event.stopPropagation());
-    document.addEventListener('click', () => decoderMenu.classList.remove('show'));
+    const onDocClickCloseDecoder = () => decoderMenu.classList.remove('show');
+    document.addEventListener('click', onDocClickCloseDecoder);
     decoderSelect('protocol').addEventListener('change', syncDecoderMenu);
 
     function readDecoderConfig() {
@@ -2483,13 +2566,19 @@ function initLogicAnalyzer(containerDOM) {
 
     updateSampleRateLabels();
 
-    window.addEventListener('pico-sysinfo', (e) => {
+    const onLogicSysInfo = (e) => {
+        if (!document.body.contains(containerDOM)) return;
         const info = e.detail || {};
-        NUM_SAMPLES = (info.chip && info.chip.includes('RP2040')) ? 40000 : 80000;
+        if (typeof info.logic_samples === 'number' && Number.isFinite(info.logic_samples) && info.logic_samples > 0) {
+            NUM_SAMPLES = info.logic_samples;
+        } else {
+            NUM_SAMPLES = (info.chip && info.chip.includes('RP2040')) ? 20000 : 80000;
+        }
         updateSampleRateLabels();
         if (!rawLogicData) visualTimebaseUs = getFullScaleTimebaseUs();
         forceRedraw();
-    });
+    };
+    window.addEventListener('pico-sysinfo', onLogicSysInfo);
     
     // Digital channel color palette
     const colors = [
@@ -2548,7 +2637,7 @@ function initLogicAnalyzer(containerDOM) {
     });
 
     // Process incoming logic analyzer capture chunks
-    window.addEventListener('pico-logic-rx', (e) => {
+    const onLogicRx = (e) => {
         if (!document.body.contains(containerDOM)) return;
         
         const dataPayload = e.detail;
@@ -2570,7 +2659,7 @@ function initLogicAnalyzer(containerDOM) {
         const decompressed = new Uint8Array(NUM_SAMPLES);
         let writeIndex = 0;
         
-        for (let i = 0; i < compressedBytes.length; i += 2) {
+        for (let i = 0; i + 1 < compressedBytes.length; i += 2) {
             const val = compressedBytes[i];
             const count = compressedBytes[i + 1];
             
@@ -2591,7 +2680,8 @@ function initLogicAnalyzer(containerDOM) {
         visualTimebaseUs = getFullScaleTimebaseUs(displayedSampleRate);
         xOffsetSamples = 0; 
         forceRedraw();
-    });
+    };
+    window.addEventListener('pico-logic-rx', onLogicRx);
 
     // Toggle visibility of specific digital pins
     pinBtns.forEach(btn => {
@@ -2682,10 +2772,11 @@ function initLogicAnalyzer(containerDOM) {
         canvas.style.cursor = 'grabbing';
     });
 
-    window.addEventListener('mouseup', () => {
+    const onLogicMouseUp = () => {
         isDragging = false;
         canvas.style.cursor = 'crosshair';
-    });
+    };
+    window.addEventListener('mouseup', onLogicMouseUp);
 
     // Support horizontal drag-to-pan functionality
     canvas.addEventListener('mousemove', (e) => {
@@ -2713,11 +2804,12 @@ function initLogicAnalyzer(containerDOM) {
     });
 
     // Auto-resize logic analyzer canvas
-    new ResizeObserver(() => {
+    const logicResizeObs = new ResizeObserver(() => {
         canvas.width = canvas.parentElement.clientWidth;
         canvas.height = canvas.parentElement.clientHeight;
         forceRedraw();
-    }).observe(canvas.parentElement);
+    });
+    logicResizeObs.observe(canvas.parentElement);
 
     // Primary render loop for digital signal visualization
     function drawDecodedFrames(margin, graphW, graphH, visibleSamples) {
@@ -2866,6 +2958,18 @@ function initLogicAnalyzer(containerDOM) {
             ctx.fillText(label, x, margin.top + graphH + 6);
         }
     }
+
+    return () => {
+        if (configTimeout) clearTimeout(configTimeout);
+        if (btnRunStop.classList.contains('running')) {
+            fetch('/logic?run=0').catch(() => {});
+        }
+        document.removeEventListener('click', onDocClickCloseDecoder);
+        window.removeEventListener('pico-sysinfo', onLogicSysInfo);
+        window.removeEventListener('pico-logic-rx', onLogicRx);
+        window.removeEventListener('mouseup', onLogicMouseUp);
+        logicResizeObs.disconnect();
+    };
 }
 
 // Bus utilities - shared code for I2C and SPI master interfaces

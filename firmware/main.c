@@ -34,6 +34,7 @@
 #include "pico/bootrom.h"
 #include "pico/unique_id.h"
 #include "pico/multicore.h"
+#include "pico/critical_section.h"
 
 // Network Services & lwIP
 #include "dhserver.h"
@@ -186,6 +187,11 @@ static volatile uint16_t psu_adj_current_ma = 500;
 static uint32_t uart_baud_hz = PICOLAB_UART_BAUD_RATE;
 static uint32_t i2c0_baud_hz = 100000;
 static bool i2c0_configured = false;
+static bool spi0_configured = false;
+
+// Per-pin PWM state so duty and frequency updates preserve each other
+static uint32_t pin_pwm_freq_hz[NUM_MANAGED_PINS];
+static uint8_t pin_pwm_duty_pct[NUM_MANAGED_PINS];
 
 
 #if PICOLAB_HAS_ADJ_RAIL
@@ -244,10 +250,12 @@ static bool queue_system_command(const char *cmd) {
 }
 
 static void spi0_apply_config(uint32_t baud_hz) {
+    if (baud_hz == 0) baud_hz = 1000000;
     spi_init(PICOLAB_SPI_ID, baud_hz);
     gpio_set_function(PICOLAB_SPI_SCK_PIN, GPIO_FUNC_SPI);
     gpio_set_function(PICOLAB_SPI_MOSI_PIN, GPIO_FUNC_SPI);
     gpio_set_function(PICOLAB_SPI_MISO_PIN, GPIO_FUNC_SPI);
+    spi0_configured = true;
 }
 
 static void uart_apply_config(uint32_t baud_hz) {
@@ -561,6 +569,39 @@ static bool psu_set_adj_current(unsigned int milliamps) {
 #define CAPTURE_BUF_SIZE 12000
 
 // Internal buffers and DMA/Trigger state trackers
+typedef struct {
+    int trig_ch;
+    float trig_level_v;
+    bool trig_rising;
+    float timebase_ms;
+    float x_offset_ms;
+    uint8_t active_mask;
+    uint8_t active_count;
+    int mode; // 0 = Normal, 1 = Single, 2 = Auto
+} scope_config_t;
+
+static critical_section_t scope_cfg_cs;
+static scope_config_t scope_cfg_pending = {
+    .trig_ch = 0,
+    .trig_level_v = 1.5f,
+    .trig_rising = true,
+    .timebase_ms = 10.0f,
+    .x_offset_ms = 0.0f,
+    .active_mask = (uint8_t)((1u << PICOLAB_ADC_ACTIVE_CHANNELS) - 1u),
+    .active_count = PICOLAB_ADC_ACTIVE_CHANNELS,
+    .mode = 0
+};
+static scope_config_t scope_cfg_active = {
+    .trig_ch = 0,
+    .trig_level_v = 1.5f,
+    .trig_rising = true,
+    .timebase_ms = 10.0f,
+    .x_offset_ms = 0.0f,
+    .active_mask = (uint8_t)((1u << PICOLAB_ADC_ACTIVE_CHANNELS) - 1u),
+    .active_count = PICOLAB_ADC_ACTIVE_CHANNELS,
+    .mode = 0
+};
+
 static uint16_t raw_buffer[CAPTURE_BUF_SIZE];
 volatile uint16_t scope_buffer[MAX_SCOPE_SAMPLES];
 volatile bool scope_running = false;
@@ -570,16 +611,15 @@ volatile bool scope_data_ready = false;
 volatile bool scope_rearm_requested = false;
 volatile bool scope_stop_requested = false;
 
-volatile int scope_trig_ch = 0;           
-volatile float scope_trig_level_v = 1.5f;
-volatile bool scope_trig_rising = true;
-volatile float scope_timebase_ms = 10.0f;
-volatile float scope_x_offset_ms = 0.0f;
+// Metadata captured alongside scope_buffer so Core 0 always encodes matching header fields
+static volatile int scope_captured_trig_ch = 0;
+static volatile float scope_captured_timebase_ms = 10.0f;
+static volatile uint8_t scope_captured_active_mask = (uint8_t)((1u << PICOLAB_ADC_ACTIVE_CHANNELS) - 1u);
+static volatile int scope_captured_samples = MAX_SCOPE_SAMPLES;
+static volatile int scope_captured_mode = 0;
+
 static int scope_dma_chan = -1;
-volatile uint8_t scope_active_mask = (1u << PICOLAB_ADC_ACTIVE_CHANNELS) - 1u;
-volatile uint8_t scope_active_count = PICOLAB_ADC_ACTIVE_CHANNELS;
-volatile int scope_current_samples = MAX_SCOPE_SAMPLES;
-volatile int scope_mode = 0; // 0 = Normal, 1 = Single, 2 = Auto
+static int scope_current_samples = MAX_SCOPE_SAMPLES;
 
 static uint32_t hunt_index = 0;
 static uint32_t trigger_index = 0;
@@ -661,8 +701,8 @@ static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstu
 
 size_t base64_encode(const uint8_t *src, size_t len, char *out) {
     size_t i = 0, j = 0;
-    // Process 3-byte blocks into 4-byte Base64 strings
-    for (; i < len - 2; i += 3) {
+    // Process 3-byte blocks into 4-byte Base64 strings (guard against size_t underflow when len < 2)
+    for (; i + 2 < len; i += 3) {
         out[j++] = b64_table[(src[i] >> 2) & 0x3F];
         out[j++] = b64_table[((src[i] & 0x3) << 4) | ((src[i + 1] & 0xF0) >> 4)];
         out[j++] = b64_table[((src[i + 1] & 0xF) << 2) | ((src[i + 2] & 0xC0) >> 6)];
@@ -834,6 +874,20 @@ void logic_task(void) {
     }
 }
 
+static void scope_sync_active_config(void) {
+    critical_section_enter_blocking(&scope_cfg_cs);
+    scope_cfg_active = scope_cfg_pending;
+    critical_section_exit(&scope_cfg_cs);
+
+    if (scope_cfg_active.active_count == 0) {
+        scope_cfg_active.active_mask = 1u;
+        scope_cfg_active.active_count = 1u;
+    }
+    if (scope_cfg_active.timebase_ms <= 0.0f) {
+        scope_cfg_active.timebase_ms = 10.0f;
+    }
+}
+
 // Oscilloscope sampling task executing on Core 1.
 // Evaluates trigger levels against incoming continuous DMA ring-buffer acquisitions.
 static void scope_start_capture(void) {
@@ -843,15 +897,15 @@ static void scope_start_capture(void) {
 
     int first_ch = 0;
     for (int channel = 0; channel < NUM_ANALOG_CHANNELS; channel++) {
-        if (scope_active_mask & (1u << channel)) {
+        if (scope_cfg_active.active_mask & (1u << channel)) {
             first_ch = logical_adc_to_hw_input(channel);
             break;
         }
     }
 
     adc_select_input(first_ch);
-    if (scope_active_count > 1) {
-        adc_set_round_robin(logical_adc_mask_to_hw_mask(scope_active_mask));
+    if (scope_cfg_active.active_count > 1) {
+        adc_set_round_robin(logical_adc_mask_to_hw_mask(scope_cfg_active.active_mask));
     }
 
     dma_channel_set_write_addr(scope_dma_chan, raw_buffer, false);
@@ -865,6 +919,10 @@ static void scope_start_capture(void) {
 
 void scope_task(void) {
     if (!scope_running || scope_data_ready) return;
+
+    const uint8_t active_mask = scope_cfg_active.active_mask;
+    const uint8_t active_count = scope_cfg_active.active_count;
+    if (active_count == 0 || scope_current_samples <= 0) return;
 
     // Calculate current write head in the cyclic DMA buffer
     uint32_t current_index = CAPTURE_BUF_SIZE - dma_channel_hw_addr(scope_dma_chan)->transfer_count;
@@ -884,43 +942,43 @@ void scope_task(void) {
     // Determine target channel position within the interleaved data
     int target_ch_offset = 0;
     int active_idx = 0;
-    for(int b=0; b<NUM_ANALOG_CHANNELS; b++) {
-        if(scope_active_mask & (1<<b)) {
-            if(b == scope_trig_ch) target_ch_offset = active_idx;
+    for (int b = 0; b < NUM_ANALOG_CHANNELS; b++) {
+        if (active_mask & (1u << b)) {
+            if (b == scope_cfg_active.trig_ch) target_ch_offset = active_idx;
             active_idx++;
         }
     }
 
     if (!scope_triggered) {
-        float total_time_ms = scope_timebase_ms * 10.0f;
-        float offset_fraction = scope_x_offset_ms / total_time_ms;
+        float total_time_ms = scope_cfg_active.timebase_ms * 10.0f;
+        float offset_fraction = scope_cfg_active.x_offset_ms / total_time_ms;
         
         // Calculate pre-trigger sample count based on horizontal offset
         int pre_trigger = (int)(scope_current_samples * (0.5f - offset_fraction));
         
         // Constrain pre-trigger to valid buffer boundaries
-        if (pre_trigger < scope_active_count) pre_trigger = scope_active_count;
-        if (pre_trigger >= scope_current_samples - scope_active_count) {
-            pre_trigger = scope_current_samples - scope_active_count;
+        if (pre_trigger < active_count) pre_trigger = active_count;
+        if (pre_trigger >= scope_current_samples - active_count) {
+            pre_trigger = scope_current_samples - active_count;
         }
 
         // Snap pre-trigger alignment to channel frame boundary
-        pre_trigger -= (pre_trigger % scope_active_count); 
-        if (pre_trigger == 0) pre_trigger = scope_active_count;
+        pre_trigger -= (pre_trigger % active_count); 
+        if (pre_trigger <= 0) pre_trigger = active_count;
 
         // Apply hysteresis to trigger thresholds to reject baseline noise
-        uint16_t thresh = (uint16_t)((scope_trig_level_v / PICOLAB_ADC_FULL_SCALE_V) * 4095.0f);
+        uint16_t thresh = (uint16_t)((scope_cfg_active.trig_level_v / PICOLAB_ADC_FULL_SCALE_V) * 4095.0f);
         uint16_t hysteresis = 100; 
         uint16_t thresh_high = (thresh + hysteresis < 4095) ? thresh + hysteresis : 4095;
         uint16_t thresh_low  = (thresh > hysteresis) ? thresh - hysteresis : 0;
 
         while (hunt_index < current_index) {
-            if ((hunt_index % scope_active_count) == target_ch_offset) {
+            if ((int)(hunt_index % active_count) == target_ch_offset) {
                 uint16_t val = raw_buffer[hunt_index];
                 bool is_triggered = false;
                 
                 // Arm trigger when signal crosses hysteresis threshold, fire on main threshold
-                if (scope_trig_rising) {
+                if (scope_cfg_active.trig_rising) {
                     if (val <= thresh_low) trigger_armed = true;
                     if (trigger_armed && val >= thresh_high) is_triggered = true;
                 } else {
@@ -930,11 +988,11 @@ void scope_task(void) {
 
                 if (is_triggered) {
                     // Only accept trigger if we have collected enough pre-trigger history
-                    if (hunt_index >= pre_trigger) {
+                    if (hunt_index >= (uint32_t)pre_trigger) {
                         scope_triggered = true;
-                        trigger_index = hunt_index - pre_trigger;
-                        trigger_index -= (trigger_index % scope_active_count);
-                        stop_index = trigger_index + scope_current_samples;
+                        trigger_index = hunt_index - (uint32_t)pre_trigger;
+                        trigger_index -= (trigger_index % active_count);
+                        stop_index = trigger_index + (uint32_t)scope_current_samples;
 
                         // Abort if acquisition will run past end of capture buffer
                         if (stop_index > CAPTURE_BUF_SIZE) {
@@ -955,17 +1013,17 @@ void scope_task(void) {
         }
 
         // Auto mode timeout handler (forces trigger if no edges found)
-        if (!scope_triggered && scope_mode == 2) {
-            uint32_t timeout_ms = (uint32_t)(scope_timebase_ms * 10.0f) + 100;
+        if (!scope_triggered && scope_cfg_active.mode == 2) {
+            uint32_t timeout_ms = (uint32_t)(scope_cfg_active.timebase_ms * 10.0f) + 100;
             if (timeout_ms < 200) timeout_ms = 200; 
 
             bool buffer_full = (!dma_channel_is_busy(scope_dma_chan)) && (current_index >= CAPTURE_BUF_SIZE);
             
             if ((to_ms_since_boot(get_absolute_time()) - auto_hunt_start_ms > timeout_ms) || buffer_full) {
-                if (current_index >= scope_current_samples) {
+                if (current_index >= (uint32_t)scope_current_samples) {
                     scope_triggered = true;
-                    trigger_index = current_index - scope_current_samples;
-                    trigger_index -= (trigger_index % scope_active_count);
+                    trigger_index = current_index - (uint32_t)scope_current_samples;
+                    trigger_index -= (trigger_index % active_count);
                     stop_index = current_index; 
                 }
             }
@@ -977,9 +1035,23 @@ void scope_task(void) {
             dma_channel_abort(scope_dma_chan);
             adc_set_round_robin(0); 
 
-            // Copy captured slice into finalized display buffer
-            memcpy((void*)scope_buffer, (void*)&raw_buffer[trigger_index], scope_current_samples * sizeof(uint16_t));
+            // Guard buffer bounds before copying finalized capture slice
+            int copy_samples = scope_current_samples;
+            if (copy_samples > MAX_SCOPE_SAMPLES) copy_samples = MAX_SCOPE_SAMPLES;
+            if (trigger_index + (uint32_t)copy_samples > CAPTURE_BUF_SIZE) {
+                trigger_index = CAPTURE_BUF_SIZE - (uint32_t)copy_samples;
+                trigger_index -= (trigger_index % active_count);
+            }
 
+            memcpy((void*)scope_buffer, (void*)&raw_buffer[trigger_index], (size_t)copy_samples * sizeof(uint16_t));
+
+            scope_captured_trig_ch = scope_cfg_active.trig_ch;
+            scope_captured_timebase_ms = scope_cfg_active.timebase_ms;
+            scope_captured_active_mask = active_mask;
+            scope_captured_samples = copy_samples;
+            scope_captured_mode = scope_cfg_active.mode;
+
+            __dmb();
             scope_data_ready = true;
             hunt_index = CAPTURE_BUF_SIZE; 
         }
@@ -1042,24 +1114,32 @@ void core1_entry(void) {
             dma_channel_abort(scope_dma_chan);
             adc_set_round_robin(0);
             
+            scope_sync_active_config();
+
             scope_triggered = false;
             scope_data_ready = false;
             trigger_index = 0;
             stop_index = 0;
             trigger_armed = false;
             
-            // Calculate required ADC clock divider based on timebase
-            float total_time_s = (scope_timebase_ms * 10.0f) / 1000.0f;
-            float fs = MAX_SCOPE_SAMPLES / total_time_s; 
-            scope_current_samples = MAX_SCOPE_SAMPLES;
+            // Calculate required ADC clock divider based on timebase (192 MHz ADC clock)
+            float total_time_s = (scope_cfg_active.timebase_ms * 10.0f) / 1000.0f;
+            float fs = (float)MAX_SCOPE_SAMPLES / total_time_s; 
+            uint8_t active_count = scope_cfg_active.active_count;
+            scope_current_samples = MAX_SCOPE_SAMPLES - (MAX_SCOPE_SAMPLES % active_count);
 
             if (fs >= 2000000.0f) {
                 fs = 2000000.0f; 
                 scope_current_samples = (int)(fs * total_time_s);
-                scope_current_samples -= (scope_current_samples % scope_active_count); 
-                adc_set_clkdiv(0); 
+                scope_current_samples -= (scope_current_samples % active_count);
+                if (scope_current_samples < (int)active_count) scope_current_samples = active_count;
+                if (scope_current_samples > MAX_SCOPE_SAMPLES) scope_current_samples = MAX_SCOPE_SAMPLES - (MAX_SCOPE_SAMPLES % active_count);
+                adc_set_clkdiv(0.0f); 
             } else {
-                adc_set_clkdiv(192000000.0f / fs); 
+                float div = (192000000.0f / fs) - 1.0f;
+                if (div < 96.0f) div = 0.0f;
+                if (div > 65535.0f) div = 65535.0f;
+                adc_set_clkdiv(div); 
             }
 
             scope_start_capture();
@@ -1198,6 +1278,14 @@ static bool dns_query_proc(const char *name, ip4_addr_t *addr) {
 }
 
 void tud_network_init_cb(void) {
+    while (tx_pbuf_tail != tx_pbuf_head) {
+        struct pbuf *q = tx_pbuf_queue[tx_pbuf_tail];
+        tx_pbuf_queue[tx_pbuf_tail] = NULL;
+        tx_pbuf_tail = (tx_pbuf_tail + 1) % TX_PBUF_QUEUE_LEN;
+        if (q != NULL) {
+            pbuf_free(q);
+        }
+    }
     tx_pbuf_head = 0;
     tx_pbuf_tail = 0;
 }
@@ -1244,6 +1332,42 @@ const char * cgi_toggle_handler(int iIndex, int iNumParams, char *pcParam[], cha
     return "/ok.json";
 }
 
+// Compute PWM clkdiv and wrap for any clk_sys and frequency (down to ~12 Hz, e.g. 50 Hz servos)
+static void pwm_apply_pin_config(int pin_index, uint8_t phys_pin) {
+    uint32_t freq_hz = pin_pwm_freq_hz[pin_index];
+    if (freq_hz == 0) freq_hz = 1000;
+
+    uint32_t sys_hz = clock_get_hz(clk_sys);
+    uint32_t top = 10000;
+    float div = (float)sys_hz / ((float)freq_hz * (float)top);
+
+    if (div > 255.0f) {
+        // Increase wrap up to 65535 so low frequencies (e.g. 50 Hz) stay accurate
+        div = 255.0f;
+        uint32_t calc_top = (uint32_t)(((float)sys_hz / (div * (float)freq_hz)) + 0.5f);
+        if (calc_top < 100) calc_top = 100;
+        if (calc_top > 65535) calc_top = 65535;
+        top = calc_top;
+        div = (float)sys_hz / ((float)freq_hz * (float)top);
+        if (div > 255.9375f) div = 255.9375f;
+    } else if (div < 1.0f) {
+        div = 1.0f;
+        uint32_t calc_top = (uint32_t)(((float)sys_hz / (float)freq_hz) + 0.5f);
+        if (calc_top < 2) calc_top = 2;
+        if (calc_top > 65535) calc_top = 65535;
+        top = calc_top;
+    }
+
+    uint slice_num = pwm_gpio_to_slice_num(phys_pin);
+    uint chan = pwm_gpio_to_channel(phys_pin);
+    // Use wrap = top - 1 so level = top produces a true glitch-free 100% HIGH
+    pwm_set_wrap(slice_num, (uint16_t)(top - 1));
+    pwm_set_clkdiv(slice_num, div);
+    uint32_t level = ((uint32_t)pin_pwm_duty_pct[pin_index] * top + 50u) / 100u;
+    pwm_set_chan_level(slice_num, chan, (uint16_t)level);
+    pwm_set_enabled(slice_num, true);
+}
+
 // Configure pin as input, output, or PWM
 static void config_pin_mode(int pin_index, uint8_t phys_pin, const char* mode) {
     if (strcmp(mode, "in") == 0) {
@@ -1255,11 +1379,8 @@ static void config_pin_mode(int pin_index, uint8_t phys_pin, const char* mode) {
     } else if (strcmp(mode, "pwm") == 0) {
         gpio_set_function(phys_pin, GPIO_FUNC_PWM);
         board_set_pin_direction(pin_index, true);
-        uint slice_num = pwm_gpio_to_slice_num(phys_pin);
-        pwm_set_wrap(slice_num, 10000); 
-        pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), 0); 
-        pwm_set_clkdiv(slice_num, 12.5f); 
-        pwm_set_enabled(slice_num, true);
+        if (pin_pwm_freq_hz[pin_index] == 0) pin_pwm_freq_hz[pin_index] = 1000;
+        pwm_apply_pin_config(pin_index, phys_pin);
     }
 }
 
@@ -1288,22 +1409,23 @@ const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], cha
     if (is_valid_pin_index(target_pin)) {
         uint8_t phys_pin = MANAGED_PINS[target_pin];
 
+        if (pwm_freq > 0) {
+            pin_pwm_freq_hz[target_pin] = (uint32_t)pwm_freq;
+        }
+        if (pwm_duty >= 0 && pwm_duty <= 100) {
+            pin_pwm_duty_pct[target_pin] = (uint8_t)pwm_duty;
+        }
+
         if (strlen(mode) > 0) config_pin_mode(target_pin, phys_pin, mode);
         if (pull_param) config_pin_pull(target_pin, phys_pin, pull_up);
 
-        if (pwm_duty >= 0 && pwm_duty <= 100) {
-            uint slice_num = pwm_gpio_to_slice_num(phys_pin);
-            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), pwm_duty * 100);
-        }
         if (drive > 0) {
             set_gpio_drive_strength(phys_pin, drive);
         }
-        if (pwm_freq > 0) {
-            uint slice_num = pwm_gpio_to_slice_num(phys_pin);
-            float div = (float)clock_get_hz(clk_sys) / (pwm_freq * 10000.0f);
-            if (div < 1.0f) div = 1.0f;
-            if (div > 255.9f) div = 255.9f;
-            pwm_set_clkdiv(slice_num, div);
+        if ((pwm_freq > 0 || (pwm_duty >= 0 && pwm_duty <= 100)) && strlen(mode) == 0) {
+            if (gpio_get_function(phys_pin) == GPIO_FUNC_PWM) {
+                pwm_apply_pin_config(target_pin, phys_pin);
+            }
         }
     }
     return "/ok.json";
@@ -1364,43 +1486,73 @@ const char * cgi_scope_handler(int iIndex, int iNumParams, char *pcParam[], char
     const char *run_val = query_value(iNumParams, pcParam, pcValue, "run");
     bool rearm = false;
     if (run_val) {
-        scope_running = atoi(run_val);
+        scope_running = atoi(run_val) != 0;
         rearm = true;
     }
 
-    scope_trig_ch = query_value_int(iNumParams, pcParam, pcValue, "trig_ch", scope_trig_ch);
-    scope_trig_level_v = query_value_float(iNumParams, pcParam, pcValue, "trig_level", scope_trig_level_v);
-    scope_trig_rising = query_value_int(iNumParams, pcParam, pcValue, "trig_edge", scope_trig_rising);
-    scope_timebase_ms = query_value_float(iNumParams, pcParam, pcValue, "tb", scope_timebase_ms);
-    scope_x_offset_ms = query_value_float(iNumParams, pcParam, pcValue, "x_off", scope_x_offset_ms);
-    scope_mode = query_value_int(iNumParams, pcParam, pcValue, "mode", scope_mode);
+    critical_section_enter_blocking(&scope_cfg_cs);
+    scope_config_t cfg = scope_cfg_pending;
+    critical_section_exit(&scope_cfg_cs);
 
-    if (!is_analog_channel_available(scope_trig_ch)) scope_trig_ch = 0;
-    if (scope_trig_level_v < 0.0f) scope_trig_level_v = 0.0f;
-    if (scope_trig_level_v > PICOLAB_ADC_FULL_SCALE_V) scope_trig_level_v = PICOLAB_ADC_FULL_SCALE_V;
+    int new_trig_ch = query_value_int(iNumParams, pcParam, pcValue, "trig_ch", cfg.trig_ch);
+    float new_trig_level = query_value_float(iNumParams, pcParam, pcValue, "trig_level", cfg.trig_level_v);
+    bool new_trig_rising = query_value_int(iNumParams, pcParam, pcValue, "trig_edge", cfg.trig_rising ? 1 : 0) != 0;
+    float new_tb = query_value_float(iNumParams, pcParam, pcValue, "tb", cfg.timebase_ms);
+    float new_x_off = query_value_float(iNumParams, pcParam, pcValue, "x_off", cfg.x_offset_ms);
+    int new_mode = query_value_int(iNumParams, pcParam, pcValue, "mode", cfg.mode);
 
+    if (!is_analog_channel_available(new_trig_ch)) new_trig_ch = 0;
+    if (new_trig_level < 0.0f) new_trig_level = 0.0f;
+    if (new_trig_level > PICOLAB_ADC_FULL_SCALE_V) new_trig_level = PICOLAB_ADC_FULL_SCALE_V;
+    if (new_tb <= 0.0f) new_tb = 10.0f;
+    if (new_mode < 0 || new_mode > 2) new_mode = 0;
+
+    uint8_t new_mask = cfg.active_mask;
+    uint8_t new_count = cfg.active_count;
     const char *mask_val = query_value(iNumParams, pcParam, pcValue, "mask");
     if (mask_val) {
-        uint8_t allowed_mask = (1u << NUM_ANALOG_CHANNELS) - 1u;
-        scope_active_mask = (uint8_t)(atoi(mask_val) & allowed_mask);
-        if (is_analog_channel_available(scope_trig_ch)) {
-            scope_active_mask |= (uint8_t)(1u << scope_trig_ch);
+        uint8_t allowed_mask = (uint8_t)((1u << NUM_ANALOG_CHANNELS) - 1u);
+        new_mask = (uint8_t)(atoi(mask_val) & allowed_mask);
+        if (is_analog_channel_available(new_trig_ch)) {
+            new_mask |= (uint8_t)(1u << new_trig_ch);
         }
-        scope_active_count = 0;
+        // Strip unavailable channels (e.g. A4 on standard Pico)
+        uint8_t hw_valid_mask = 0;
         for (int b = 0; b < NUM_ANALOG_CHANNELS; b++) {
-            if (scope_active_mask & (1 << b)) scope_active_count++;
+            if (is_analog_channel_available(b)) hw_valid_mask |= (uint8_t)(1u << b);
         }
-        if (scope_active_count == 0) {
-            scope_active_mask = 1;
-            scope_active_count = 1;
+        new_mask &= hw_valid_mask;
+
+        new_count = 0;
+        for (int b = 0; b < NUM_ANALOG_CHANNELS; b++) {
+            if (new_mask & (1u << b)) new_count++;
+        }
+        if (new_count == 0) {
+            new_mask = 1u;
+            new_count = 1u;
         }
     }
 
+    cfg.trig_ch = new_trig_ch;
+    cfg.trig_level_v = new_trig_level;
+    cfg.trig_rising = new_trig_rising;
+    cfg.timebase_ms = new_tb;
+    cfg.x_offset_ms = new_x_off;
+    cfg.active_mask = new_mask;
+    cfg.active_count = new_count;
+    cfg.mode = new_mode;
+
+    critical_section_enter_blocking(&scope_cfg_cs);
+    scope_cfg_pending = cfg;
+    critical_section_exit(&scope_cfg_cs);
+
     if (scope_running && rearm) {
         scope_stop_requested = false;
+        __dmb();
         scope_rearm_requested = true;
     } else if (!scope_running) {
         scope_rearm_requested = false;
+        __dmb();
         scope_stop_requested = true;
     }
     return "/ok.json";
@@ -1434,24 +1586,6 @@ const char * cgi_logic_handler(int iIndex, int iNumParams, char *pcParam[], char
     }
 
     return "/ok.json";
-}
-
-// Convert hex string to byte array
-static size_t parse_hex_string(const char* hex, uint8_t* out_buf, size_t max_len) {
-    size_t len = 0;
-    while (hex && hex[0] && hex[1] && len < max_len) {
-        uint8_t byte = 0;
-        for (int i = 0; i < 2; i++) {
-            char c = hex[i];
-            byte <<= 4;
-            if (c >= '0' && c <= '9') byte |= (c - '0');
-            else if (c >= 'a' && c <= 'f') byte |= (c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') byte |= (c - 'A' + 10);
-        }
-        out_buf[len++] = byte;
-        hex += 2;
-    }
-    return len;
 }
 
 static int hex_nibble(char c) {
@@ -1582,7 +1716,7 @@ const char * cgi_i2c_handler(int iIndex, int iNumParams, char *pcParam[], char *
         else if (strcmp(action, "read") == 0 || strcmp(action, "writeread") == 0) {
             int rlen = query_value_int(iNumParams, pcParam, pcValue, "rlen", 1);
             if (rlen <= 0) rlen = 1;
-            if (rlen > sizeof(buf)) rlen = sizeof(buf);
+            if (rlen > (int)sizeof(buf)) rlen = (int)sizeof(buf);
             
             if (strcmp(action, "writeread") == 0) {
                 if (len == 0) {
@@ -1623,11 +1757,18 @@ const char * cgi_spi_handler(int iIndex, int iNumParams, char *pcParam[], char *
         queue_bus_event_json("{\"bus\":\"spi\",\"msg\":\"SPI setup at %d Hz on GPIO%d/GPIO%d/GPIO%d\"}", baud, PICOLAB_SPI_SCK_PIN, PICOLAB_SPI_MOSI_PIN, PICOLAB_SPI_MISO_PIN);
     }
     else {
+        if (!spi0_configured) spi0_apply_config(1000000);
+
         const char *data_str = query_value(iNumParams, pcParam, pcValue, "data");
         uint8_t buf[128];
         size_t len = 0;
         
-        if (data_str) len = parse_hex_string(data_str, buf, sizeof(buf));
+        if (strcmp(action, "write") == 0 || strcmp(action, "writeread") == 0) {
+            if (!parse_hex_string_strict(data_str, buf, sizeof(buf), &len)) {
+                queue_bus_event_json("{\"bus\":\"spi\",\"msg\":\"Invalid hex payload (use full byte pairs like 0A1B)\",\"err\":-3}");
+                return "/ok.json";
+            }
+        }
         spi_prepare_cs_pin(PICOLAB_SPI_DEFAULT_CS_PIN);
 
         if (strcmp(action, "write") == 0) {
@@ -1642,11 +1783,12 @@ const char * cgi_spi_handler(int iIndex, int iNumParams, char *pcParam[], char *
         }
         else if (strcmp(action, "read") == 0) {
             int rlen = query_value_int(iNumParams, pcParam, pcValue, "rlen", 1);
-            uint8_t send_val = query_value_int(iNumParams, pcParam, pcValue, "send", 0);
-            if (rlen > sizeof(buf)) rlen = sizeof(buf);
+            uint8_t send_val = (uint8_t)query_value_int(iNumParams, pcParam, pcValue, "send", 0);
+            if (rlen <= 0) rlen = 1;
+            if (rlen > (int)sizeof(buf)) rlen = (int)sizeof(buf);
             
             gpio_put(PICOLAB_SPI_DEFAULT_CS_PIN, 0);
-            int ret = spi_read_blocking(PICOLAB_SPI_ID, send_val, buf, rlen);
+            int ret = spi_read_blocking(PICOLAB_SPI_ID, send_val, buf, (size_t)rlen);
             gpio_put(PICOLAB_SPI_DEFAULT_CS_PIN, 1);
 
             if (ret >= 0) {
@@ -1659,8 +1801,9 @@ const char * cgi_spi_handler(int iIndex, int iNumParams, char *pcParam[], char *
         }
         else if (strcmp(action, "writeread") == 0) {
             int rlen = query_value_int(iNumParams, pcParam, pcValue, "rlen", 1);
-            uint8_t send_val = query_value_int(iNumParams, pcParam, pcValue, "send", 0);
-            if (rlen > sizeof(buf)) rlen = sizeof(buf);
+            uint8_t send_val = (uint8_t)query_value_int(iNumParams, pcParam, pcValue, "send", 0);
+            if (rlen <= 0) rlen = 1;
+            if (rlen > (int)sizeof(buf)) rlen = (int)sizeof(buf);
             
             gpio_put(PICOLAB_SPI_DEFAULT_CS_PIN, 0);
             int wret = spi_write_blocking(PICOLAB_SPI_ID, buf, len);
@@ -1668,7 +1811,7 @@ const char * cgi_spi_handler(int iIndex, int iNumParams, char *pcParam[], char *
             
             // Only proceed to read if the write phase succeeded
             if (wret >= 0) {
-                rret = spi_read_blocking(PICOLAB_SPI_ID, send_val, buf, rlen);
+                rret = spi_read_blocking(PICOLAB_SPI_ID, send_val, buf, (size_t)rlen);
             }
             gpio_put(PICOLAB_SPI_DEFAULT_CS_PIN, 1);
 
@@ -1997,13 +2140,12 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             cli_puts_line("ERR: gpio pwm needs duty or freq plus a value.");
             return;
         }
-        config_pin_mode(pin_idx, phys_pin, "pwm");
-        uint slice_num = pwm_gpio_to_slice_num(phys_pin);
         if (strcmp(argv[3], "duty") == 0) {
             int duty = atoi(argv[4]);
             if (duty < 0) duty = 0;
             if (duty > 100) duty = 100;
-            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), duty * 100);
+            pin_pwm_duty_pct[pin_idx] = (uint8_t)duty;
+            config_pin_mode(pin_idx, phys_pin, "pwm");
             cli_printf("D%d PWM duty = %d%%\r\n", pin_idx+1, duty);
         } else if (strcmp(argv[3], "freq") == 0) {
             unsigned int freq = 0;
@@ -2011,10 +2153,8 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
                 cli_puts_line("ERR: invalid PWM frequency.");
                 return;
             }
-            float div = (float)clock_get_hz(clk_sys) / (freq * 10000.0f);
-            if (div < 1.0f) div = 1.0f;
-            if (div > 255.9f) div = 255.9f;
-            pwm_set_clkdiv(slice_num, div);
+            pin_pwm_freq_hz[pin_idx] = (uint32_t)freq;
+            config_pin_mode(pin_idx, phys_pin, "pwm");
             cli_printf("D%d PWM frequency = %u Hz\r\n", pin_idx+1, freq);
         } else {
             cli_puts_line("ERR: gpio pwm needs duty or freq.");
@@ -2131,8 +2271,12 @@ static void cli_cmd_i2c(int argc, char *argv[]) {
 
     if (strcmp(argv[1], "write") == 0) {
         int ret = i2c_write_timeout_us(PICOLAB_I2C0_ID, addr, buf, len, false, I2C_XFER_TIMEOUT_US);
-        if (ret >= 0) cli_printf("I2C write ok (%d bytes)\r\n", ret);
-        else cli_printf("I2C write failed (%d)\r\n", ret);
+        if (ret >= 0) {
+            cli_printf("I2C write ok (%d bytes)\r\n", ret);
+        } else {
+            i2c0_recover_after_error();
+            cli_printf("I2C write failed (%d)\r\n", ret);
+        }
         return;
     }
 
@@ -2193,6 +2337,7 @@ static void cli_cmd_spi(int argc, char *argv[]) {
             cli_puts_line("ERR: spi write needs hex data.");
             return;
         }
+        if (!spi0_configured) spi0_apply_config(1000000);
         uint8_t buf[128];
         size_t len = 0;
         if (!parse_hex_string_strict(argv[2], buf, sizeof(buf), &len)) {
@@ -2208,6 +2353,7 @@ static void cli_cmd_spi(int argc, char *argv[]) {
     }
 
     if (strcmp(argv[1], "read") == 0) {
+        if (!spi0_configured) spi0_apply_config(1000000);
         if (argc >= 3) parse_uint_auto(argv[2], &rlen);
         if (rlen == 0) rlen = 1;
         if (rlen > 128) rlen = 128;
@@ -2424,7 +2570,9 @@ static bool handle_sse_uart(void) {
     int max_chars = (uart_rx_len > 128) ? 128 : uart_rx_len;
     for (int i = 0; i < max_chars; i++) {
         unsigned char c = (unsigned char)uart_rx_buffer[i];
-        int escaped_len = (c < 0x20 && c != '\n' && c != '\r') ? 6 :
+        // Escape control chars and non-ASCII bytes (>= 0x7F) as \u00XX so binary UART data never breaks JSON.parse()
+        bool needs_unicode_escape = (c < 0x20 && c != '\n' && c != '\r') || c >= 0x7F;
+        int escaped_len = needs_unicode_escape ? 6 :
                           (c == '\n' || c == '\r' || c == '"' || c == '\\') ? 2 : 1;
         if (pos + escaped_len + 5 > (int)sizeof(buf)) break;
 
@@ -2432,7 +2580,7 @@ static bool handle_sse_uart(void) {
         else if (c == '\r') { buf[pos++] = '\\'; buf[pos++] = 'r'; }
         else if (c == '"') { buf[pos++] = '\\'; buf[pos++] = '"'; }
         else if (c == '\\') { buf[pos++] = '\\'; buf[pos++] = '\\'; }
-        else if (c < 0x20) {
+        else if (needs_unicode_escape) {
             buf[pos++] = '\\'; buf[pos++] = 'u';
             buf[pos++] = '0'; buf[pos++] = '0';
             buf[pos++] = hex_digits[c >> 4];
@@ -2485,19 +2633,26 @@ static bool handle_sse_sysinfo(void) {
     chip_name = "RP-Unknown";
 #endif
 
-    char buf[256];
+    char buf[384];
     int len = snprintf(buf, sizeof(buf), 
         "event: sysinfo\n"
-        "data: {\"fw\":\"Version %s\",\"board\":\"%s\",\"chip\":\"%s\",\"rev\":%d,\"serial\":\"%s\",\"flash\":%lu,\"flash_used\":%.2f,\"ram\":%lu,\"ram_used\":%.f,\"clk\":%lu,\"adc_fs\":%.1f,\"adc_ch\":%d,\"has_adj\":%d,\"ip\":\"%s\"}\n\n",
+        "data: {\"fw\":\"Version %s\",\"board\":\"%s\",\"chip\":\"%s\",\"rev\":%d,\"serial\":\"%s\",\"flash\":%lu,\"flash_used\":%.2f,\"ram\":%lu,\"ram_used\":%.0f,\"clk\":%lu,\"adc_fs\":%.1f,\"adc_ch\":%d,\"has_adj\":%d,\"rail_min\":%.2f,\"rail_max\":%.2f,\"logic_samples\":%u,\"ip\":\"%s\"}\n\n",
         PICOLAB_FIRMWARE_VERSION, PICOLAB_BOARD_NAME, chip_name, chip_rev, global_serial_str,
         global_flash_mb, flash_used_mb, total_ram_kb, used_ram_kb, clock_get_hz(clk_sys) / 1000000,
         PICOLAB_ADC_FULL_SCALE_V, PICOLAB_ADC_ACTIVE_CHANNELS, PICOLAB_HAS_ADJ_RAIL ? 1 : 0,
-        ip4addr_ntoa(&ipaddr));
+        PICOLAB_RAIL_VOUT_MIN_MV / 1000.0f, PICOLAB_RAIL_VOUT_MAX_MV / 1000.0f,
+        (unsigned int)MAX_LOGIC_SAMPLES, ip4addr_ntoa(&ipaddr));
+
+    if (len <= 0 || len >= (int)sizeof(buf)) {
+        send_sysinfo_pending = false;
+        return false;
+    }
 
     if (tcp_sndbuf(sse_pcb) > (uint16_t)len) {
-        tcp_write(sse_pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY);
-        send_sysinfo_pending = false;
-        return true;
+        if (tcp_write(sse_pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+            send_sysinfo_pending = false;
+            return true;
+        }
     }
     return false;
 }
@@ -2521,33 +2676,48 @@ static bool handle_sse_gpio(void) {
 // Formats binary oscilloscope capture data into Base64 and pushes via SSE
 static bool handle_sse_scope(void) {
     if (!scope_data_ready) return false;
+    __dmb();
 
     static char b64_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 4]; 
-    static char sse_out_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 100]; 
+    static char sse_out_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 128]; 
 
-    base64_encode((uint8_t*)scope_buffer, (size_t)(scope_current_samples * 2), b64_buf);
+    int captured_samples = scope_captured_samples;
+    if (captured_samples < 0) captured_samples = 0;
+    if (captured_samples > MAX_SCOPE_SAMPLES) captured_samples = MAX_SCOPE_SAMPLES;
+
+    base64_encode((uint8_t*)scope_buffer, (size_t)(captured_samples * 2), b64_buf);
 
     int total_len = snprintf(sse_out_buf, sizeof(sse_out_buf), 
-        "event: scope\ndata: {\"ch\":%d,\"tb\":%.1f,\"mask\":%d,\"data\":\"%s\"}\n\n", 
-        scope_trig_ch, (double)scope_timebase_ms, scope_active_mask, b64_buf);
+        "event: scope\ndata: {\"ch\":%d,\"tb\":%.6g,\"mask\":%d,\"data\":\"%s\"}\n\n", 
+        scope_captured_trig_ch, (double)scope_captured_timebase_ms, scope_captured_active_mask, b64_buf);
+
+    if (total_len <= 0 || total_len >= (int)sizeof(sse_out_buf)) {
+        scope_triggered = false;
+        __dmb();
+        scope_data_ready = false;
+        return false;
+    }
 
     if (tcp_sndbuf(sse_pcb) >= (uint16_t)total_len) {
         err_t err = tcp_write(sse_pcb, sse_out_buf, (u16_t)total_len, TCP_WRITE_FLAG_COPY);
 
         if (err == ERR_OK) {
-            scope_data_ready = false; 
-            if (scope_mode == 0 || scope_mode == 2) {
-                scope_triggered = false; 
-            } else if (scope_mode == 1) {
-                scope_running = false; 
+            // Update running/triggered flags BEFORE clearing scope_data_ready so Core 1 never observes stale state
+            if (scope_captured_mode == 1) {
+                scope_running = false;
+                scope_triggered = false;
+            } else {
+                scope_triggered = false;
             }
+            __dmb();
+            scope_data_ready = false; 
             return true;
         } else if (err == ERR_MEM) {
             return false; 
         } else {
-            scope_data_ready = false;
             scope_triggered = false;
-            hunt_index = CAPTURE_BUF_SIZE;
+            __dmb();
+            scope_data_ready = false;
         }
     }
     return false;
@@ -2576,6 +2746,8 @@ static bool handle_sse_bus(void) {
 // Packs long logical channel sample series into Run-Length Encoding (RLE) byte pairs [value, count]
 // to maximize transmission efficiency across netif buffers.
 size_t rle_compress_logic(volatile uint8_t* raw_data, size_t raw_len, uint8_t* out_buf, size_t max_out) {
+    if (raw_len == 0 || max_out < 2) return 0;
+
     size_t out_idx = 0;
     uint8_t current_val = raw_data[0];
     uint8_t current_count = 1;
@@ -2584,14 +2756,14 @@ size_t rle_compress_logic(volatile uint8_t* raw_data, size_t raw_len, uint8_t* o
         if (raw_data[i] == current_val && current_count < 255) {
             current_count++;
         } else {
-            if (out_idx >= max_out - 2) break; 
+            if (out_idx + 2 > max_out) break; 
             out_buf[out_idx++] = current_val;
             out_buf[out_idx++] = current_count;
             current_val = raw_data[i];
             current_count = 1;
         }
     }
-    if (out_idx < max_out - 2) {
+    if (out_idx + 2 <= max_out) {
         out_buf[out_idx++] = current_val;
         out_buf[out_idx++] = current_count;
     }
@@ -2720,7 +2892,7 @@ err_t httpd_post_begin(void *connection, const char *uri, const char *http_reque
     (void) post_auto_wnd;
     if (strcmp(uri, "/uart_tx") == 0) {
         current_post_connection = connection;
-        snprintf(response_uri, response_uri_len, "/index.html"); 
+        snprintf(response_uri, response_uri_len, "/ok.json"); 
         return ERR_OK;
     }
     return ERR_VAL; 
@@ -2729,12 +2901,17 @@ err_t httpd_post_begin(void *connection, const char *uri, const char *http_reque
 // Copies chunks of the HTTP POST body directly into the UART transmit ring buffer
 err_t httpd_post_receive_data(void *connection, struct pbuf *p) {
     if (connection == current_post_connection && p != NULL) {
-        for (uint16_t i = 0; i < p->len; i++) {
-            uint16_t next_head = (uart_tx_head + 1) % UART_TX_BUF_SIZE;
-            if (next_head != uart_tx_tail) { 
-                uart_tx_buffer[uart_tx_head] = ((uint8_t*)p->payload)[i];
-                uart_tx_head = next_head;
-            } else break; 
+        for (struct pbuf *q = p; q != NULL; q = q->next) {
+            const uint8_t *data = (const uint8_t *)q->payload;
+            for (uint16_t i = 0; i < q->len; i++) {
+                uint16_t next_head = (uart_tx_head + 1) % UART_TX_BUF_SIZE;
+                if (next_head != uart_tx_tail) { 
+                    uart_tx_buffer[uart_tx_head] = data[i];
+                    uart_tx_head = next_head;
+                } else {
+                    break;
+                }
+            }
         }
         pbuf_free(p); 
         return ERR_OK;
@@ -2745,9 +2922,10 @@ err_t httpd_post_receive_data(void *connection, struct pbuf *p) {
 
 // Cleanup after HTTP POST finishes
 void httpd_post_finished(void *connection, char *response_uri, u16_t response_uri_len) {
-    (void) connection;
-    (void) response_uri;
-    (void) response_uri_len;
+    if (connection == current_post_connection) {
+        current_post_connection = NULL;
+    }
+    snprintf(response_uri, response_uri_len, "/ok.json");
 }
 
 // Handles deferred bootloader jumps or full system resets
@@ -2793,6 +2971,8 @@ static void board_runtime_init(void) {
 
     for (int i = 0; i < NUM_MANAGED_PINS; i++) {
         uint8_t pin = MANAGED_PINS[i];
+        pin_pwm_freq_hz[i] = 1000;
+        pin_pwm_duty_pct[i] = 0;
         gpio_init(pin);
         board_set_pin_direction(i, false);
         board_set_pin_pull(i, false);
@@ -2850,6 +3030,7 @@ int main(void) {
     pico_get_unique_board_id_string(global_serial_str, sizeof(global_serial_str));
     send_sysinfo_pending = true;
 
+    critical_section_init(&scope_cfg_cs);
     board_runtime_init();
     
     // TinyUSB setup for virtual USB Ethernet functionality

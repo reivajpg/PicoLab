@@ -31,10 +31,27 @@ set(PICO_TINYUSB_PATH "${PICO_TINYUSB_PATH}" CACHE PATH "Path to TinyUSB")
 project(pico_lab)
 pico_sdk_init()
 
+# Allow selecting hardware target from CMake CLI (e.g. -DPICOLAB_HW_TARGET=HW_PICO)
+set(PICOLAB_HW_TARGET "HW_PICOLAB_REV2" CACHE STRING "Target hardware: HW_PICO, HW_PICOLAB_REV1, or HW_PICOLAB_REV2")
+set_property(CACHE PICOLAB_HW_TARGET PROPERTY STRINGS HW_PICO HW_PICOLAB_REV1 HW_PICOLAB_REV2)
+if(PICOLAB_HW_TARGET STREQUAL "HW_PICO" OR PICOLAB_HW_TARGET STREQUAL "1")
+    set(PICOLAB_HW_TARGET_VALUE 1)
+elseif(PICOLAB_HW_TARGET STREQUAL "HW_PICOLAB_REV1" OR PICOLAB_HW_TARGET STREQUAL "2")
+    set(PICOLAB_HW_TARGET_VALUE 2)
+elseif(PICOLAB_HW_TARGET STREQUAL "HW_PICOLAB_REV2" OR PICOLAB_HW_TARGET STREQUAL "3")
+    set(PICOLAB_HW_TARGET_VALUE 3)
+else()
+    message(FATAL_ERROR "Invalid PICOLAB_HW_TARGET='${PICOLAB_HW_TARGET}'. Use HW_PICO, HW_PICOLAB_REV1, or HW_PICOLAB_REV2.")
+endif()
+
+set(PICOLAB_VERSION "1.0.0" CACHE STRING "PicoLab firmware version string")
+message(STATUS "PicoLab build: target=${PICOLAB_HW_TARGET} (${PICOLAB_HW_TARGET_VALUE}), board=${PICO_BOARD}, version=${PICOLAB_VERSION}")
+
 # Let the SDK status LED source consume the same hardware macros as the application.
 set_property(SOURCE
     ${PICO_SDK_PATH}/src/rp2_common/pico_status_led/status_led.c
     APPEND PROPERTY COMPILE_OPTIONS
+    "-DPICOLAB_HW_TARGET=${PICOLAB_HW_TARGET_VALUE}"
     "-include" "${CMAKE_CURRENT_LIST_DIR}/board_config.h"
 )
 
@@ -48,8 +65,8 @@ add_executable(
     ${PICO_TINYUSB_PATH}/lib/networking/rndis_reports.c
 )
 
-set(PICOLAB_VERSION "1.0.0")
 target_compile_definitions(pico_lab PRIVATE
+    PICOLAB_HW_TARGET=${PICOLAB_HW_TARGET_VALUE}
     PICOLAB_FIRMWARE_VERSION="${PICOLAB_VERSION}"
     PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=1
     PICO_USB_RESET_SUPPORT_MS_OS_20_DESCRIPTOR=0
