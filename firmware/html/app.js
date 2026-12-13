@@ -2572,7 +2572,7 @@ function initLogicAnalyzer(containerDOM) {
         if (typeof info.logic_samples === 'number' && Number.isFinite(info.logic_samples) && info.logic_samples > 0) {
             NUM_SAMPLES = info.logic_samples;
         } else {
-            NUM_SAMPLES = (info.chip && info.chip.includes('RP2040')) ? 20000 : 80000;
+            NUM_SAMPLES = (info.chip && info.chip.includes('RP2040')) ? 40000 : 80000;
         }
         updateSampleRateLabels();
         if (!rawLogicData) visualTimebaseUs = getFullScaleTimebaseUs();

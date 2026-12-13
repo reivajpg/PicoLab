@@ -85,11 +85,10 @@ target_include_directories(pico_lab PRIVATE
     ${PICO_TINYUSB_PATH}/lib/networking
 )
 
-# Create a dummy library for HTML content
-pico_add_library(pico_httpd_content NOFLAG)
+# Generate gzip-compressed lwIP httpd filesystem (pico_fsdata.inc) at build time
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-# Convert raw web files into C code automatically
-pico_set_lwip_httpd_content(pico_httpd_content INTERFACE 
+set(PICOLAB_WEB_ASSETS
     ${CMAKE_CURRENT_LIST_DIR}/html/index.html
     ${CMAKE_CURRENT_LIST_DIR}/html/style.css
     ${CMAKE_CURRENT_LIST_DIR}/html/app.js
@@ -100,6 +99,29 @@ pico_set_lwip_httpd_content(pico_httpd_content INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/html/pinout_pico2.webp
     ${CMAKE_CURRENT_LIST_DIR}/html/pinout_picolab.webp
 )
+
+set(PICOLAB_FSDATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/pico_httpd")
+set(PICOLAB_FSDATA_FILE "${PICOLAB_FSDATA_DIR}/pico_fsdata.inc")
+
+add_custom_command(
+    OUTPUT "${PICOLAB_FSDATA_FILE}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PICOLAB_FSDATA_DIR}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_LIST_DIR}/tools/make_fsdata.py"
+        --output "${PICOLAB_FSDATA_FILE}"
+        ${PICOLAB_WEB_ASSETS}
+    DEPENDS
+        "${CMAKE_CURRENT_LIST_DIR}/tools/make_fsdata.py"
+        ${PICOLAB_WEB_ASSETS}
+    COMMENT "Generating gzip-compressed lwIP httpd content (pico_fsdata.inc)"
+    VERBATIM
+)
+
+add_custom_target(pico_httpd_content_fsdata DEPENDS "${PICOLAB_FSDATA_FILE}")
+
+add_library(pico_httpd_content INTERFACE)
+add_dependencies(pico_httpd_content pico_httpd_content_fsdata)
+target_include_directories(pico_httpd_content INTERFACE "${PICOLAB_FSDATA_DIR}")
+add_dependencies(pico_lab pico_httpd_content_fsdata)
 
 # Link the necessary Pico SDK, TinyUSB, and lwIP libraries
 target_link_libraries(pico_lab PRIVATE

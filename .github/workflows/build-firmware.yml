@@ -42,7 +42,7 @@ jobs:
           node --check firmware/html/app.js
           node --check firmware/html/winbox.js
 
-      - name: Verify embedded web assets exist
+      - name: Verify embedded web assets and fsdata generator
         run: |
           for asset in index.html style.css app.js ok.json winbox.js winbox.min.css wallpaper.svg pinout_pico2.webp pinout_picolab.webp; do
             if [ ! -s "firmware/html/${asset}" ]; then
@@ -50,6 +50,18 @@ jobs:
               exit 1
             fi
           done
+          python3 firmware/tools/make_fsdata.py \
+            --output /tmp/pico_fsdata_test.inc \
+            firmware/html/index.html \
+            firmware/html/style.css \
+            firmware/html/app.js \
+            firmware/html/ok.json \
+            firmware/html/winbox.js \
+            firmware/html/winbox.min.css \
+            firmware/html/wallpaper.svg \
+            firmware/html/pinout_pico2.webp \
+            firmware/html/pinout_picolab.webp
+          test -s /tmp/pico_fsdata_test.inc
 
   build-firmware:
     name: Build (${{ matrix.name }})

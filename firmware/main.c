@@ -627,9 +627,10 @@ static uint32_t stop_index = 0;
 static bool trigger_armed = false;
 static uint32_t auto_hunt_start_ms = 0;
 
-// Logic analyzer buffer definitions
-#if defined(PICO_RP2040) // The RP2040 does not have enough SRAM for the full array
-    #define MAX_LOGIC_SAMPLES 20000
+// Logic analyzer buffer definitions (streaming RLE avoids a second static buffer,
+// freeing 80 KB on RP2350 and allowing 40,000 samples on RP2040)
+#if defined(PICO_RP2040)
+    #define MAX_LOGIC_SAMPLES 40000
 #else
     #define MAX_LOGIC_SAMPLES 80000
 #endif
@@ -866,6 +867,7 @@ void logic_task(void) {
                 logic_buffer[i] = logic_remap_lut[logic_buffer[i]];
             }
 #endif
+            __dmb();
             logic_data_ready = true;
             logic_running = false; 
             logic_triggered = false;
@@ -2534,6 +2536,8 @@ static err_t sse_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
     return ERR_OK;
 }
 
+static uint32_t sse_connection_id = 0;
+
 // Callback fired by lwIP when a new TCP client connects to SSE server
 static err_t sse_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
     (void) arg;
@@ -2544,6 +2548,7 @@ static err_t sse_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
     sse_pcb = newpcb; 
     sse_headers_sent = false; 
     browser_connection_active = false;
+    sse_connection_id++;
     tcp_nagle_disable(newpcb); 
     tcp_err(newpcb, sse_err_cb);
     tcp_recv(newpcb, sse_recv_cb);
@@ -2743,110 +2748,134 @@ static bool handle_sse_bus(void) {
     return false;
 }
 
-// Packs long logical channel sample series into Run-Length Encoding (RLE) byte pairs [value, count]
-// to maximize transmission efficiency across netif buffers.
-size_t rle_compress_logic(volatile uint8_t* raw_data, size_t raw_len, uint8_t* out_buf, size_t max_out) {
-    if (raw_len == 0 || max_out < 2) return 0;
-
+// Encodes one RLE chunk [value, count] directly from logic_buffer without needing
+// a second full-size static buffer and without truncating high-entropy signals.
+// max_out must be a multiple of 6 (lcm(2, 3)) so non-final chunks never emit '=' Base64 padding.
+static size_t rle_encode_chunk(const volatile uint8_t *raw_data, size_t raw_len,
+                               size_t *raw_pos, uint8_t *out_buf, size_t max_out) {
     size_t out_idx = 0;
-    uint8_t current_val = raw_data[0];
-    uint8_t current_count = 1;
+    size_t pos = *raw_pos;
 
-    for (size_t i = 1; i < raw_len; i++) {
-        if (raw_data[i] == current_val && current_count < 255) {
-            current_count++;
-        } else {
-            if (out_idx + 2 > max_out) break; 
-            out_buf[out_idx++] = current_val;
-            out_buf[out_idx++] = current_count;
-            current_val = raw_data[i];
-            current_count = 1;
+    while (pos < raw_len && out_idx + 2 <= max_out) {
+        uint8_t val = raw_data[pos++];
+        uint8_t count = 1;
+        while (pos < raw_len && raw_data[pos] == val && count < 255) {
+            pos++;
+            count++;
         }
+        out_buf[out_idx++] = val;
+        out_buf[out_idx++] = count;
     }
-    if (out_idx + 2 <= max_out) {
-        out_buf[out_idx++] = current_val;
-        out_buf[out_idx++] = current_count;
-    }
+
+    *raw_pos = pos;
     return out_idx;
 }
 
-// Processes the large logic analyzer buffer over SSE by chunking it to avoid memory exhaustion
+// Streams logic analyzer captures over SSE using on-the-fly RLE compression and
+// TCP send-buffer pacing (eliminates 80 KB static rle_buf and artificial 5 ms stalls).
 static bool handle_sse_logic(void) {
-    static int send_offset = 0;
-    static int send_state = 0; 
-    static uint32_t last_chunk_time = 0;
+    static int send_state = 0;
+    static size_t raw_pos = 0;
     static uint32_t send_generation = 0;
-    static char b64_buf[516]; 
-    static char sse_buf[600]; 
-    
-    static uint8_t rle_buf[MAX_LOGIC_SAMPLES]; 
-    static size_t rle_len = 0;
+    static uint32_t active_conn_id = 0;
+    static uint8_t chunk_buf[768]; // 384 RLE pairs; divisible by 3 -> no mid-stream Base64 padding
+    static size_t chunk_len = 0;
+    static char b64_buf[1028];     // ((768 + 2) / 3) * 4 + 1 = 1025
+    static char sse_buf[1088];     // "event: logic_data\ndata: " (24) + 1024 + "\n\n" (2) + NUL
 
     if (!logic_data_ready) {
         send_state = 0;
+        raw_pos = 0;
+        chunk_len = 0;
         return false;
     }
 
-    uint32_t now = to_ms_since_boot(get_absolute_time());
-    if (now - last_chunk_time < 5) {
-        return false;
+    // If the browser reconnected mid-transfer, restart cleanly from logic_start
+    if (send_state != 0 && active_conn_id != sse_connection_id) {
+        send_state = 0;
+        raw_pos = 0;
+        chunk_len = 0;
     }
+
+    bool wrote_any = false;
 
     if (send_state == 0) {
-        rle_len = rle_compress_logic(logic_buffer, MAX_LOGIC_SAMPLES, rle_buf, sizeof(rle_buf));
         send_generation = logic_generation;
+        active_conn_id = sse_connection_id;
+        raw_pos = 0;
+        chunk_len = 0;
 
-        const char* start_evt = "event: logic_start\ndata: {}\n\n";
-        if (tcp_sndbuf(sse_pcb) >= strlen(start_evt)) {
-            if (tcp_write(sse_pcb, start_evt, strlen(start_evt), TCP_WRITE_FLAG_COPY) == ERR_OK) {
-                send_state = 1;
-                send_offset = 0;
-                last_chunk_time = now;
-                return true; 
-            }
+        const char *start_evt = "event: logic_start\ndata: {}\n\n";
+        size_t start_len = strlen(start_evt);
+        if (tcp_sndbuf(sse_pcb) < (uint16_t)start_len) {
+            return false;
         }
-        return false;
+        if (tcp_write(sse_pcb, start_evt, (u16_t)start_len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+            return false;
+        }
+        send_state = 1;
+        wrote_any = true;
     }
 
     if (send_state == 1) {
-        int raw_chunk_size = 384; 
-        if ((size_t)(rle_len - (size_t)send_offset) < (size_t)raw_chunk_size) {
-            raw_chunk_size = (int)(rle_len - (size_t)send_offset);
-        }
-
-        int b64_chunk_size = ((raw_chunk_size + 2) / 3) * 4;
-
-        if (tcp_sndbuf(sse_pcb) >= (uint16_t)(b64_chunk_size + 30)) {
-            base64_encode(&rle_buf[send_offset], (size_t)raw_chunk_size, b64_buf);
-            int len = snprintf(sse_buf, sizeof(sse_buf), "event: logic_data\ndata: %s\n\n", b64_buf);
-            
-            if (tcp_write(sse_pcb, sse_buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-                send_offset += raw_chunk_size;
-                last_chunk_time = now;
-
-                if ((size_t)send_offset >= rle_len) {
+        // Send up to 4 chunks per loop iteration while TCP send buffer has room
+        for (int burst = 0; burst < 4; burst++) {
+            if (chunk_len == 0) {
+                if (raw_pos >= MAX_LOGIC_SAMPLES) {
                     send_state = 2;
+                    break;
                 }
-                return true; 
+                chunk_len = rle_encode_chunk(logic_buffer, MAX_LOGIC_SAMPLES, &raw_pos,
+                                             chunk_buf, sizeof(chunk_buf));
+                if (chunk_len == 0) {
+                    send_state = 2;
+                    break;
+                }
+            }
+
+            size_t b64_chunk_size = ((chunk_len + 2) / 3) * 4;
+            if (tcp_sndbuf(sse_pcb) < (uint16_t)(b64_chunk_size + 32)) {
+                return wrote_any;
+            }
+
+            base64_encode(chunk_buf, chunk_len, b64_buf);
+            int len = snprintf(sse_buf, sizeof(sse_buf), "event: logic_data\ndata: %s\n\n", b64_buf);
+            if (len <= 0 || len >= (int)sizeof(sse_buf)) {
+                send_state = 2;
+                break;
+            }
+
+            if (tcp_write(sse_pcb, sse_buf, (u16_t)len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+                return wrote_any;
+            }
+
+            chunk_len = 0;
+            wrote_any = true;
+
+            if (raw_pos >= MAX_LOGIC_SAMPLES) {
+                send_state = 2;
+                break;
             }
         }
-        return false; 
     }
 
     if (send_state == 2) {
         char end_evt[128];
-        int len = snprintf(end_evt, sizeof(end_evt), "event: logic_end\ndata: {\"rate\":%.0f,\"generation\":%u}\n\n", (double)logic_sample_rate_hz, send_generation);
-        if (tcp_sndbuf(sse_pcb) >= (uint16_t)len) {
-            if (tcp_write(sse_pcb, end_evt, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) { 
+        int len = snprintf(end_evt, sizeof(end_evt),
+                           "event: logic_end\ndata: {\"rate\":%.0f,\"generation\":%u}\n\n",
+                           (double)logic_sample_rate_hz, send_generation);
+        if (len > 0 && len < (int)sizeof(end_evt) && tcp_sndbuf(sse_pcb) >= (uint16_t)len) {
+            if (tcp_write(sse_pcb, end_evt, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
                 send_state = 0;
-                logic_data_ready = false; 
-                last_chunk_time = now;
-                return true;
+                raw_pos = 0;
+                chunk_len = 0;
+                logic_data_ready = false;
+                wrote_any = true;
             }
         }
     }
 
-    return false;
+    return wrote_any;
 }
 
 // Telemetry poll loop for organizing SSE data streams
@@ -3026,8 +3055,16 @@ int main(void) {
     board_init();
     hw_uart_bridge_init();
 
-    // Retrieve unique pico ID to assign distinct serial numbers
+    // Retrieve unique pico ID to assign distinct serial numbers and USB MAC address
+    pico_unique_board_id_t board_id;
+    pico_get_unique_board_id(&board_id);
     pico_get_unique_board_id_string(global_serial_str, sizeof(global_serial_str));
+    tud_network_mac_address[0] = 0x02; // Locally administered, unicast
+    tud_network_mac_address[1] = board_id.id[3];
+    tud_network_mac_address[2] = board_id.id[4];
+    tud_network_mac_address[3] = board_id.id[5];
+    tud_network_mac_address[4] = board_id.id[6];
+    tud_network_mac_address[5] = board_id.id[7] & 0xFEu; // Even LSB; lwIP netif uses ^0x01
     send_sysinfo_pending = true;
 
     critical_section_init(&scope_cfg_cs);
