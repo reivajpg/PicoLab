@@ -2678,30 +2678,43 @@ static bool handle_sse_gpio(void) {
     return false;
 }
 
-// Formats binary oscilloscope capture data into Base64 and pushes via SSE
+// Formats binary oscilloscope capture data into Base64 directly inside the SSE buffer
+// (avoids an extra ~10.7 KB static b64_buf and eliminates a full-frame string copy).
 static bool handle_sse_scope(void) {
     if (!scope_data_ready) return false;
     __dmb();
 
-    static char b64_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 4]; 
-    static char sse_out_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 128]; 
+    static char sse_out_buf[((MAX_SCOPE_SAMPLES * 2) * 4 / 3) + 128];
 
     int captured_samples = scope_captured_samples;
     if (captured_samples < 0) captured_samples = 0;
     if (captured_samples > MAX_SCOPE_SAMPLES) captured_samples = MAX_SCOPE_SAMPLES;
 
-    base64_encode((uint8_t*)scope_buffer, (size_t)(captured_samples * 2), b64_buf);
+    int prefix_len = snprintf(sse_out_buf, sizeof(sse_out_buf),
+        "event: scope\ndata: {\"ch\":%d,\"tb\":%.6g,\"mask\":%d,\"data\":\"",
+        scope_captured_trig_ch, (double)scope_captured_timebase_ms, scope_captured_active_mask);
 
-    int total_len = snprintf(sse_out_buf, sizeof(sse_out_buf), 
-        "event: scope\ndata: {\"ch\":%d,\"tb\":%.6g,\"mask\":%d,\"data\":\"%s\"}\n\n", 
-        scope_captured_trig_ch, (double)scope_captured_timebase_ms, scope_captured_active_mask, b64_buf);
-
-    if (total_len <= 0 || total_len >= (int)sizeof(sse_out_buf)) {
+    size_t raw_bytes = (size_t)(captured_samples * 2);
+    size_t b64_max_len = ((raw_bytes + 2) / 3) * 4;
+    if (prefix_len <= 0 || (size_t)prefix_len + b64_max_len + 6 > sizeof(sse_out_buf)) {
         scope_triggered = false;
         __dmb();
         scope_data_ready = false;
         return false;
     }
+
+    size_t b64_len = base64_encode((uint8_t*)scope_buffer, raw_bytes, sse_out_buf + prefix_len);
+    int suffix_len = snprintf(sse_out_buf + prefix_len + b64_len,
+        sizeof(sse_out_buf) - (size_t)prefix_len - b64_len,
+        "\"}\n\n");
+    if (suffix_len <= 0) {
+        scope_triggered = false;
+        __dmb();
+        scope_data_ready = false;
+        return false;
+    }
+
+    int total_len = prefix_len + (int)b64_len + suffix_len;
 
     if (tcp_sndbuf(sse_pcb) >= (uint16_t)total_len) {
         err_t err = tcp_write(sse_pcb, sse_out_buf, (u16_t)total_len, TCP_WRITE_FLAG_COPY);

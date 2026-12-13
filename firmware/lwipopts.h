@@ -56,12 +56,29 @@
 #define LWIP_IP_ACCEPT_UDP_PORT(p)      ((p) == PP_NTOHS(67))
 
 #define TCP_MSS 1460
-#define TCP_WND (12 * TCP_MSS)       // Increase window to ~17KB
-#define TCP_SND_BUF (12 * TCP_MSS)   // Increase send buffer to ~17KB
-#define TCP_SND_QUEUELEN 32          // Massively increase segment queue (default is too low)
-#define MEMP_NUM_PBUF 64             // Give lwIP more PBUF structures to track the segments
-#define MEMP_NUM_TCP_PCB 10          // Allow more simultaneous HTTP connections so fetch() doesn't bottleneck
-#define MEMP_NUM_TCP_SEG 128
+#if defined(PICO_RP2040)
+// Tuned for RP2040's 264 KB SRAM: saves ~75 KB of .bss while preserving full USB 1.1 throughput
+// and keeping TCP_SND_BUF (14.6 KB) comfortably above the max ~10.7 KB oscilloscope SSE frame.
+#define TCP_WND                         (8 * TCP_MSS)
+#define TCP_SND_BUF                     (10 * TCP_MSS)
+#define TCP_SND_QUEUELEN                24
+#define MEMP_NUM_PBUF                   32
+#define MEMP_NUM_TCP_PCB                8
+#define MEMP_NUM_TCP_SEG                48
+#define MEM_SIZE                        (20 * 1024)
+#define LWIP_TCP_INITIAL_CWND           (6 * TCP_MSS)
+#define PBUF_POOL_SIZE                  24
+#else
+#define TCP_WND                         (12 * TCP_MSS)       // Increase window to ~17KB
+#define TCP_SND_BUF                     (12 * TCP_MSS)       // Increase send buffer to ~17KB
+#define TCP_SND_QUEUELEN                32                   // Massively increase segment queue (default is too low)
+#define MEMP_NUM_PBUF                   64                   // Give lwIP more PBUF structures to track the segments
+#define MEMP_NUM_TCP_PCB                10                   // Allow more simultaneous HTTP connections so fetch() doesn't bottleneck
+#define MEMP_NUM_TCP_SEG                128
+#define MEM_SIZE                        (32 * 1024)
+#define LWIP_TCP_INITIAL_CWND           (10 * TCP_MSS)
+#define PBUF_POOL_SIZE                  64
+#endif
 //#define LWIP_DISABLE_TCP_SANITY_CHECKS  0
 
 #define ETHARP_SUPPORT_STATIC_ENTRIES   1
@@ -82,11 +99,8 @@
 #define LWIP_IPV6_MLD                   0
 #define LWIP_IPV6_SEND_ROUTER_SOLICIT   0
 
-#define MEM_SIZE                        (32 * 1024)
 #define LWIP_HTTPD_LIMIT_SENDING_TO_2MSS 0
 #define LWIP_HTTPD_TCP_NODELAY          1
-#define LWIP_TCP_INITIAL_CWND           (10 * TCP_MSS)
-#define PBUF_POOL_SIZE                  64
 #define MEMP_NUM_TCP_PCB_LISTEN         5
 
 void hw_debug_print(const char *format, ...);

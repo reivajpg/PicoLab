@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Check JavaScript syntax
         run: |
@@ -85,7 +85,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install ARM toolchain and build dependencies
         run: |
@@ -105,7 +105,7 @@ jobs:
 
       - name: Cache Raspberry Pi Pico SDK ${{ env.PICO_SDK_VERSION }}
         id: cache-pico-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/pico-sdk
           key: pico-sdk-${{ env.PICO_SDK_VERSION }}-v1
@@ -123,12 +123,13 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
           if [ -n "${INPUT_VERSION}" ]; then
             FW_VER="${INPUT_VERSION}"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             FW_VER="${GITHUB_REF#refs/tags/v}"
           else
-            FW_VER="1.0.0"
+            FW_VER="1.0.0-${SHORT_SHA}"
           fi
           echo "value=${FW_VER}" >> "$GITHUB_OUTPUT"
           echo "Building PicoLab v${FW_VER} for ${{ matrix.name }}"
@@ -167,7 +168,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact_name }}
           path: |
@@ -178,7 +179,10 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch'
     needs:
       - frontend-check
       - build-firmware
@@ -186,8 +190,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
       - name: Download compiled UF2 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-artifacts
           merge-multiple: true
@@ -200,15 +209,56 @@ jobs:
           ls -lh release-files/
           cat release-files/SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Publish Release or Pre-release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --clobber
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" release-files/* --clobber
+            else
+              gh release create "$TAG" release-files/* \
+                --title "PicoLab ${TAG}" \
+                --generate-notes
+            fi
           else
-            gh release create "$TAG" release-files/* \
-              --title "PicoLab ${TAG}" \
-              --generate-notes
+            TAG="prerelease"
+            SHORT_SHA="${GITHUB_SHA::7}"
+            COMMIT_SUBJECT="$(git log -1 --pretty=%s)"
+            BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+            FW_VER="${INPUT_VERSION:-1.0.0-${SHORT_SHA}}"
+
+            {
+              echo "Automatic development pre-release built from \`main\`."
+              echo ""
+              echo "- **Version**: \`${FW_VER}\`"
+              echo "- **Commit**: \`${SHORT_SHA}\` — ${COMMIT_SUBJECT}"
+              echo "- **Built**: ${BUILD_DATE}"
+              echo "- **Workflow run**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              echo ""
+              echo "### Included Firmware Images"
+              echo "- \`pico_lab_Pico_RP2040.uf2\` — Raspberry Pi Pico (RP2040)"
+              echo "- \`pico_lab_Pico_RP2350.uf2\` — Raspberry Pi Pico 2 (RP2350)"
+              echo "- \`pico_lab_custom_board.uf2\` — PicoLab Rev2 custom board (RP2350)"
+              echo "- \`SHA256SUMS.txt\` — SHA-256 checksums"
+            } > release-notes.md
+
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              git tag -f "$TAG" "${GITHUB_SHA}"
+              git push -f origin "refs/tags/${TAG}"
+              gh release upload "$TAG" release-files/* --clobber
+              gh release edit "$TAG" \
+                --title "PicoLab Pre-release (${FW_VER})" \
+                --notes-file release-notes.md \
+                --prerelease
+            else
+              gh release create "$TAG" release-files/* \
+                --target "${GITHUB_SHA}" \
+                --title "PicoLab Pre-release (${FW_VER})" \
+                --notes-file release-notes.md \
+                --prerelease
+            fi
           fi
