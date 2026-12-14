@@ -22,6 +22,7 @@ let RAIL_MIN_V = 0.5;
 let RAIL_MAX_V = 5.15;
 let NUM_SAMPLES = 80000;
 let LAST_SYSINFO = null;
+let LAST_HWSTATE = null;
 
 // Registry of app window titles
 const APP_TITLES = Object.freeze({
@@ -34,7 +35,8 @@ const APP_TITLES = Object.freeze({
     settings: 'System Settings',
     about: 'About',
     i2c: 'I2C Master',
-    spi: 'SPI Master'
+    spi: 'SPI Master',
+    servo: 'Servo Tester'
 });
 
 // Default dimensions and constraints for UI windows
@@ -56,7 +58,8 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     logic: { width: '800px', height: '500px', minwidth: 760, minheight: 450, class: ['no-full'] },
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
-    spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] }
+    spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
+    servo: { width: '480px', height: '500px', minwidth: 440, minheight: 460, class: ['no-full'] }
 });
 
 const UI_SETTINGS_STORAGE_KEY = 'picolab-ui-settings';
@@ -222,6 +225,7 @@ function initTelemetry() {
 
     evtSource.onopen = function() {
         fetch('/system?cmd=about').catch(() => {});
+        fetch('/system?cmd=state').catch(() => {});
     };
     
     evtSource.onmessage = function(event) {
@@ -273,6 +277,14 @@ function initTelemetry() {
         window.dispatchEvent(new CustomEvent('pico-bus-rx', { detail: data }));
     });
 
+    evtSource.addEventListener("hwstate", function(event) {
+        feedWatchdog();
+        const data = parseJsonSafe(event.data, 'HW State');
+        if (!data) return;
+        LAST_HWSTATE = data;
+        window.dispatchEvent(new CustomEvent('pico-hwstate', { detail: data }));
+    });
+
     evtSource.onerror = function() {
         dismissLoadingScreen();
         updateConnectionStatus(false);
@@ -294,7 +306,7 @@ function initTelemetry() {
         if (typeof data.logic_samples === 'number' && Number.isFinite(data.logic_samples) && data.logic_samples > 0) {
             NUM_SAMPLES = data.logic_samples;
         } else if (data.chip && data.chip.includes('RP2040')) {
-            NUM_SAMPLES = 20000;
+            NUM_SAMPLES = 40000;
         } else {
             NUM_SAMPLES = 80000;
         }
@@ -387,7 +399,8 @@ const APP_INITIALIZERS = Object.freeze({
     logic: initLogicAnalyzer,
     power: initPowerSupply,
     i2c: initI2CMaster,
-    spi: initSPIMaster
+    spi: initSPIMaster,
+    servo: initServoTester
 });
 
 const launchers = document.querySelectorAll('.launcher');
@@ -530,8 +543,25 @@ function initUartTerminal(containerDOM) {
             .catch(err => console.error("UART baud rate error:", err));
     }
 
+    function syncUartHwState(hw) {
+        if (!hw || !hw.uart) return;
+        const val = String(hw.uart);
+        if (Array.from(baudRateSelect.options).some(opt => opt.value === val)) {
+            baudRateSelect.value = val;
+        }
+    }
+
     baudRateSelect.addEventListener("change", applyBaudRate);
-    applyBaudRate();
+    if (LAST_HWSTATE && LAST_HWSTATE.uart) {
+        syncUartHwState(LAST_HWSTATE);
+    } else {
+        applyBaudRate();
+    }
+
+    const onUartHwState = (e) => {
+        if (document.body.contains(containerDOM)) syncUartHwState(e.detail);
+    };
+    window.addEventListener('pico-hwstate', onUartHwState);
 
     function appendToTerminal(text, type = 'rx') {
         if (type === 'tx') {
@@ -612,7 +642,68 @@ function initUartTerminal(containerDOM) {
 
     return () => {
         window.removeEventListener('pico-uart-rx', onUartRx);
+        window.removeEventListener('pico-hwstate', onUartHwState);
     };
+}
+
+// Sync a GPIO pin card's visual controls to match real hardware state without sending commands
+function applyPinHardwareState(cardElement, pinState) {
+    if (!cardElement || !pinState) return;
+
+    const modeMap = ['in', 'out', 'pwm'];
+    const targetMode = modeMap[pinState.m] || 'in';
+
+    cardElement.querySelectorAll('.mode-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-mode') === targetMode);
+    });
+    cardElement.querySelectorAll('.dynamic-row').forEach(row => row.classList.add('hidden'));
+    const targetRow = cardElement.querySelector(`.row-${targetMode}`);
+    if (targetRow) targetRow.classList.remove('hidden');
+
+    if (targetMode === 'in') {
+        const targetText = pinState.p ? 'Pull-Up' : 'High-Z';
+        cardElement.querySelectorAll('.row-in .sub-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.textContent.trim() === targetText);
+        });
+    } else if (targetMode === 'out') {
+        const targetText = pinState.o ? 'HIGH' : 'LOW';
+        cardElement.querySelectorAll('.row-out .sub-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.textContent.trim() === targetText);
+        });
+    } else if (targetMode === 'pwm') {
+        const pwmSlider = cardElement.querySelector('.pwm-slider');
+        const pwmValueText = cardElement.querySelector('.pwm-text');
+        const duty = Math.max(0, Math.min(100, Number(pinState.du) || 0));
+        if (pwmSlider && document.activeElement !== pwmSlider) {
+            pwmSlider.value = String(duty);
+        }
+        if (pwmValueText) {
+            pwmValueText.textContent = (pinState.pu && pinState.pu > 0) ? `${pinState.pu} µs` : `${duty}%`;
+        }
+        const dot = cardElement.querySelector('.status-dot');
+        if (dot) {
+            const intensity = (pinState.pu && pinState.pu > 0) ? Math.min(1, Math.max(0.25, duty / 100)) : (duty / 100);
+            const r = Math.round(68 * (1 - intensity));
+            const g = Math.round(68 * (1 - intensity) + 255 * intensity);
+            const b = Math.round(68 * (1 - intensity));
+            dot.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+            dot.style.boxShadow = intensity > 0 ? `0 0 ${8 * intensity}px rgba(0, 255, 0, ${intensity})` : 'none';
+        }
+    }
+
+    const driveSelect = cardElement.querySelector('.settings-menu select');
+    if (driveSelect && pinState.d && document.activeElement !== driveSelect) {
+        const val = `${pinState.d} mA`;
+        if (Array.from(driveSelect.options).some(opt => opt.value === val || parseInt(opt.value, 10) === pinState.d)) {
+            const match = Array.from(driveSelect.options).find(opt => parseInt(opt.value, 10) === pinState.d);
+            if (match) driveSelect.value = match.value;
+        }
+    }
+
+    const freqInput = cardElement.querySelector(".settings-menu input[type='number']");
+    if (freqInput && pinState.f && document.activeElement !== freqInput) {
+        freqInput.value = String(pinState.f);
+    }
 }
 
 // GPIO control - the main pin controller
@@ -625,6 +716,15 @@ function initPinControl(containerDOM) {
     const template = document.getElementById("pin-card-template");
     const activePins = new Map(); 
 
+    function openPinCard(pinName) {
+        if (activePins.has(pinName)) return;
+        const btn = containerDOM.querySelector(`.pin-select-btn[data-pin="${pinName}"]`);
+        const newCard = buildPinCard(pinName, template, containerDOM);
+        pinGrid.appendChild(newCard);
+        activePins.set(pinName, newCard);
+        if (btn) btn.classList.add("active");
+    }
+
     pinSelectBtns.forEach(btn => {
         btn.addEventListener("click", () => {
             const pinName = btn.getAttribute("data-pin");
@@ -633,19 +733,43 @@ function initPinControl(containerDOM) {
                 activePins.delete(pinName);
                 btn.classList.remove("active");
             } else {
-                const newCard = buildPinCard(pinName, template, containerDOM);
-                pinGrid.appendChild(newCard);
-                activePins.set(pinName, newCard);
-                btn.classList.add("active");
+                openPinCard(pinName);
             }
         });
     });
 
-    // enable D1 and D2 by default
-    const d1Btn = containerDOM.querySelector('.pin-select-btn[data-pin="D1"]');
-    const d2Btn = containerDOM.querySelector('.pin-select-btn[data-pin="D2"]');
-    if (d1Btn) d1Btn.click();
-    if (d2Btn) d2Btn.click();
+    // Open cards for pins already active as output/PWM in hardware, or D1 & D2 if all idle
+    let openedAnyActive = false;
+    if (LAST_HWSTATE && Array.isArray(LAST_HWSTATE.pins)) {
+        LAST_HWSTATE.pins.forEach((ps, idx) => {
+            if (ps && (ps.m === 1 || ps.m === 2 || ps.p === 1)) {
+                openPinCard(`D${idx + 1}`);
+                openedAnyActive = true;
+            }
+        });
+    }
+    if (!openedAnyActive) {
+        openPinCard('D1');
+        openPinCard('D2');
+    }
+
+    // Live-sync open cards whenever hardware state updates (e.g. from CLI or Servo Tester)
+    const onHwState = (e) => {
+        if (!document.body.contains(containerDOM)) return;
+        const hw = e.detail;
+        if (!hw || !Array.isArray(hw.pins)) return;
+        activePins.forEach((card, pinName) => {
+            const idx = parseInt(pinName.replace('D', ''), 10) - 1;
+            if (idx >= 0 && idx < hw.pins.length) {
+                applyPinHardwareState(card, hw.pins[idx]);
+            }
+        });
+    };
+    window.addEventListener('pico-hwstate', onHwState);
+
+    return () => {
+        window.removeEventListener('pico-hwstate', onHwState);
+    };
 }
 
 function buildPinCard(pinName, cardTemplate, containerDOM) {
@@ -703,9 +827,15 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
         });
     });
 
-    // Default state
-    const initialHizBtn = Array.from(cardElement.querySelectorAll('.row-in .sub-btn')).find(b => b.textContent === 'High-Z');
-    if (initialHizBtn) initialHizBtn.click();
+    // Hydrate UI from real hardware state without sending overwrite commands on open
+    const pinIdx = parseInt(pinName.replace('D', ''), 10) - 1;
+    if (LAST_HWSTATE && Array.isArray(LAST_HWSTATE.pins) && LAST_HWSTATE.pins[pinIdx]) {
+        applyPinHardwareState(cardElement, LAST_HWSTATE.pins[pinIdx]);
+    } else {
+        cardElement.querySelectorAll('.row-in .sub-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.textContent.trim() === 'High-Z');
+        });
+    }
 
     // Drive and PWM settings
     const driveSelect = cardElement.querySelector(".settings-menu select");
@@ -3818,6 +3948,7 @@ function initI2CMaster(containerDOM) {
     ensureSetup(true).catch(() => {});
 }
 
+
 // SPI Master app - configure SPI bus speed and perform full-duplex transfers
 function initSPIMaster(containerDOM) {
     const logger = createBusTableLogger(containerDOM, '#spi-log-body');
@@ -3912,4 +4043,261 @@ function initSPIMaster(containerDOM) {
     });
 
     ensureSetup(true).catch(() => {});
+}
+
+// Servo Tester app - exact microsecond 50-333 Hz PWM pulse generator with angle gauge & auto-sweep
+function initServoTester(containerDOM) {
+    const pinBtns = containerDOM.querySelectorAll('.servo-pin-btn');
+    const enableBtn = containerDOM.querySelector('.servo-enable-btn');
+    const hornEl = containerDOM.querySelector('.servo-horn');
+    const arcEl = containerDOM.querySelector('.servo-dial-arc');
+    const ARC_LEN = 270.2; // pi * 86
+    if (arcEl) arcEl.setAttribute('stroke-dasharray', String(ARC_LEN));
+    const angleValEl = containerDOM.querySelector('.servo-angle-val');
+    const usReadoutEl = containerDOM.querySelector('.servo-us-readout');
+    const dutyReadoutEl = containerDOM.querySelector('.servo-duty-readout');
+    const freqReadoutEl = containerDOM.querySelector('.servo-freq-readout');
+    const slider = containerDOM.querySelector('.servo-slider');
+    const usInput = containerDOM.querySelector('.servo-us-input');
+    const minInput = containerDOM.querySelector('.servo-min-input');
+    const maxInput = containerDOM.querySelector('.servo-max-input');
+    const freqSelect = containerDOM.querySelector('.servo-freq-select');
+    const angleBtns = containerDOM.querySelectorAll('.servo-angle-btn');
+    const rangeBtns = containerDOM.querySelectorAll('.servo-range-btn');
+    const sweepBtn = containerDOM.querySelector('.servo-sweep-btn');
+    const sweepSpeedSelect = containerDOM.querySelector('.servo-sweep-speed');
+    const statusText = containerDOM.querySelector('.servo-status-text');
+
+    let selectedPin = 0;
+    let enabled = false;
+    let minUs = 500;
+    let maxUs = 2500;
+    let freqHz = 50;
+    let pulseUs = 1500;
+    let sweepTimer = null;
+    let sweepDir = 1;
+    let sendThrottleTimer = null;
+    let pendingSend = false;
+
+    function clampPulse(us) {
+        const periodUs = Math.floor(1000000 / freqHz);
+        const safeMax = Math.min(maxUs, periodUs - 50);
+        const safeMin = Math.min(minUs, safeMax);
+        return Math.max(safeMin, Math.min(safeMax, Math.round(us)));
+    }
+
+    function sendServoOutput(forceImmediate = false) {
+        if (!enabled) return;
+        const dispatch = () => {
+            fetch(`/config?pin=${selectedPin}&mode=pwm&pwm_freq=${freqHz}&pwm_pulse_us=${pulseUs}`)
+                .catch(err => console.error('Servo PWM Error:', err));
+        };
+        if (forceImmediate) {
+            if (sendThrottleTimer) { clearTimeout(sendThrottleTimer); sendThrottleTimer = null; }
+            pendingSend = false;
+            dispatch();
+            return;
+        }
+        if (!sendThrottleTimer) {
+            dispatch();
+            pendingSend = false;
+            sendThrottleTimer = setTimeout(() => {
+                sendThrottleTimer = null;
+                if (pendingSend) {
+                    pendingSend = false;
+                    if (enabled) dispatch();
+                }
+            }, 40);
+        } else {
+            pendingSend = true;
+        }
+    }
+
+    function releaseServoPin(pinIdx) {
+        fetch(`/config?pin=${pinIdx}&mode=in&pull=hi-z`)
+            .catch(err => console.error('Servo Release Error:', err));
+    }
+
+    function updateUi() {
+        const span = Math.max(1, maxUs - minUs);
+        const frac = Math.max(0, Math.min(1, (pulseUs - minUs) / span));
+        const angle = frac * 180;
+        const dutyPct = (pulseUs * freqHz) / 10000;
+
+        if (hornEl) hornEl.setAttribute('transform', `rotate(${(angle - 90).toFixed(1)} 110 108)`);
+        if (arcEl) arcEl.setAttribute('stroke-dashoffset', (ARC_LEN * (1 - frac)).toFixed(1));
+        if (angleValEl) angleValEl.textContent = `${angle.toFixed(1)}°`;
+        if (usReadoutEl) usReadoutEl.textContent = `${pulseUs} µs`;
+        if (dutyReadoutEl) dutyReadoutEl.textContent = `${dutyPct.toFixed(2)}%`;
+        if (freqReadoutEl) freqReadoutEl.textContent = `${freqHz} Hz`;
+
+        slider.min = String(minUs);
+        slider.max = String(maxUs);
+        slider.value = String(pulseUs);
+        if (document.activeElement !== usInput) usInput.value = String(pulseUs);
+
+        enableBtn.classList.toggle('enabled', enabled);
+        enableBtn.textContent = enabled ? 'Release' : 'Enable';
+        statusText.classList.toggle('active', enabled);
+        statusText.textContent = enabled ? `D${selectedPin + 1} Active (${pulseUs} µs)` : `D${selectedPin + 1} OFF (Hi-Z)`;
+    }
+
+    function stopSweep() {
+        if (sweepTimer) {
+            clearInterval(sweepTimer);
+            sweepTimer = null;
+        }
+        sweepBtn.classList.remove('active');
+        sweepBtn.textContent = 'Auto Sweep';
+    }
+
+    function startSweep() {
+        if (!enabled) {
+            enabled = true;
+            sendServoOutput(true);
+        }
+        sweepBtn.classList.add('active');
+        sweepBtn.textContent = 'Stop Sweep';
+        if (sweepTimer) clearInterval(sweepTimer);
+        sweepTimer = setInterval(() => {
+            const step = parseInt(sweepSpeedSelect.value, 10) || 28;
+            pulseUs += sweepDir * step;
+            if (pulseUs >= maxUs) {
+                pulseUs = maxUs;
+                sweepDir = -1;
+            } else if (pulseUs <= minUs) {
+                pulseUs = minUs;
+                sweepDir = 1;
+            }
+            updateUi();
+            sendServoOutput(false);
+        }, 45);
+    }
+
+    function hydratePinFromHw(pinIdx) {
+        if (!LAST_HWSTATE || !Array.isArray(LAST_HWSTATE.pins)) return;
+        const ps = LAST_HWSTATE.pins[pinIdx];
+        if (ps && ps.m === 2 && ps.pu >= 200 && ps.pu <= 4000) {
+            enabled = true;
+            pulseUs = ps.pu;
+            if (ps.f && Array.from(freqSelect.options).some(o => Number(o.value) === ps.f)) {
+                freqHz = ps.f;
+                freqSelect.value = String(ps.f);
+            }
+        }
+    }
+
+    pinBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const newPin = parseInt(btn.getAttribute('data-pin'), 10);
+            if (newPin === selectedPin) return;
+            stopSweep();
+            if (enabled) {
+                releaseServoPin(selectedPin);
+                enabled = false;
+            }
+            selectedPin = newPin;
+            pinBtns.forEach(b => b.classList.toggle('active', b === btn));
+            hydratePinFromHw(selectedPin);
+            updateUi();
+        });
+    });
+
+    enableBtn.addEventListener('click', () => {
+        enabled = !enabled;
+        if (enabled) {
+            pulseUs = clampPulse(pulseUs);
+            sendServoOutput(true);
+        } else {
+            stopSweep();
+            releaseServoPin(selectedPin);
+        }
+        updateUi();
+    });
+
+    slider.addEventListener('input', () => {
+        stopSweep();
+        pulseUs = clampPulse(parseInt(slider.value, 10) || 1500);
+        updateUi();
+        sendServoOutput(false);
+    });
+
+    slider.addEventListener('change', () => {
+        pulseUs = clampPulse(parseInt(slider.value, 10) || 1500);
+        updateUi();
+        sendServoOutput(true);
+    });
+
+    usInput.addEventListener('change', () => {
+        stopSweep();
+        pulseUs = clampPulse(parseInt(usInput.value, 10) || 1500);
+        updateUi();
+        sendServoOutput(true);
+    });
+
+    angleBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            stopSweep();
+            const deg = parseFloat(btn.getAttribute('data-angle')) || 0;
+            pulseUs = clampPulse(minUs + (deg / 180) * (maxUs - minUs));
+            updateUi();
+            sendServoOutput(true);
+        });
+    });
+
+    rangeBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            minUs = parseInt(btn.getAttribute('data-min'), 10) || 500;
+            maxUs = parseInt(btn.getAttribute('data-max'), 10) || 2500;
+            minInput.value = String(minUs);
+            maxInput.value = String(maxUs);
+            rangeBtns.forEach(b => b.classList.toggle('active', b === btn));
+            pulseUs = clampPulse(pulseUs);
+            updateUi();
+            sendServoOutput(true);
+        });
+    });
+
+    function onBoundsChange() {
+        const newMin = Math.max(200, Math.min(3500, parseInt(minInput.value, 10) || 500));
+        const newMax = Math.max(newMin + 100, Math.min(4000, parseInt(maxInput.value, 10) || 2500));
+        minUs = newMin;
+        maxUs = newMax;
+        minInput.value = String(minUs);
+        maxInput.value = String(maxUs);
+        rangeBtns.forEach(b => {
+            b.classList.toggle('active',
+                parseInt(b.getAttribute('data-min'), 10) === minUs &&
+                parseInt(b.getAttribute('data-max'), 10) === maxUs);
+        });
+        pulseUs = clampPulse(pulseUs);
+        updateUi();
+        sendServoOutput(true);
+    }
+
+    minInput.addEventListener('change', onBoundsChange);
+    maxInput.addEventListener('change', onBoundsChange);
+
+    freqSelect.addEventListener('change', () => {
+        freqHz = parseInt(freqSelect.value, 10) || 50;
+        pulseUs = clampPulse(pulseUs);
+        updateUi();
+        sendServoOutput(true);
+    });
+
+    sweepBtn.addEventListener('click', () => {
+        if (sweepTimer) stopSweep();
+        else startSweep();
+    });
+
+    hydratePinFromHw(selectedPin);
+    updateUi();
+
+    return () => {
+        stopSweep();
+        if (sendThrottleTimer) {
+            clearTimeout(sendThrottleTimer);
+            sendThrottleTimer = null;
+        }
+    };
 }

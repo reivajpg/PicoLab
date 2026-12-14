@@ -101,6 +101,10 @@
                 <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="17" rx="3"></rect><path d="M6 2V3"></path><path d="M12 2V3"></path><path d="M18 2V3"></path><path d="M6 21v1"></path><path d="M12 21v1"></path><path d="M18 21v1"></path><text x="12" y="15.3" text-anchor="middle" fill="currentColor" stroke="none" font-weight="bold" font-size="9" font-family="Segoe UI, Arial, sans-serif">SPI</text></svg></div>
                 <span>SPI Master</span>
             </div>
+            <div class="app-icon launcher" data-app="servo">
+                <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17a8 8 0 0 1 16 0"/><line x1="12" y1="17" x2="17" y2="11"/><circle cx="12" cy="17" r="2" fill="currentColor"/><line x1="3" y1="20" x2="21" y2="20"/></svg></div>
+                <span>Servo Tester</span>
+            </div>
         </div>
         
         <div class="start-system-options">
@@ -786,6 +790,93 @@
                 </div>
             </div>
         </div>
+
+        <div id="template-servo" class="app-content">
+            <div class="servo-layout">
+                <div class="servo-pin-bar">
+                    <span class="ctrl-label">Pin</span>
+                    <div class="servo-pins">
+                        <button class="servo-pin-btn active" data-pin="0">D1</button>
+                        <button class="servo-pin-btn" data-pin="1">D2</button>
+                        <button class="servo-pin-btn" data-pin="2">D3</button>
+                        <button class="servo-pin-btn" data-pin="3">D4</button>
+                        <button class="servo-pin-btn" data-pin="4">D5</button>
+                        <button class="servo-pin-btn" data-pin="5">D6</button>
+                        <button class="servo-pin-btn" data-pin="6">D7</button>
+                        <button class="servo-pin-btn" data-pin="7">D8</button>
+                    </div>
+                    <button class="action-btn outline servo-enable-btn">Enable</button>
+                </div>
+
+                <div class="servo-dial-panel">
+                    <svg class="servo-dial-svg" viewBox="0 0 220 128" width="220" height="128">
+                        <path d="M 24 108 A 86 86 0 0 1 196 108" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="10" stroke-linecap="round"/>
+                        <path class="servo-dial-arc" d="M 24 108 A 86 86 0 0 1 196 108" fill="none" stroke="#0d84fa" stroke-width="10" stroke-linecap="round"/>
+                        <text x="16" y="122" fill="#8e8e98" font-size="10" text-anchor="middle">0°</text>
+                        <text x="110" y="14" fill="#8e8e98" font-size="10" text-anchor="middle">90°</text>
+                        <text x="204" y="122" fill="#8e8e98" font-size="10" text-anchor="middle">180°</text>
+                        <g class="servo-horn" transform="rotate(0 110 108)">
+                            <line x1="110" y1="108" x2="110" y2="34" stroke="#ffd60a" stroke-width="4" stroke-linecap="round"/>
+                            <circle cx="110" cy="34" r="4" fill="#ffd60a"/>
+                        </g>
+                        <circle cx="110" cy="108" r="7" fill="#1e1e26" stroke="#f2f2f7" stroke-width="2"/>
+                    </svg>
+                    <div class="servo-readouts">
+                        <div class="servo-angle-val">90.0°</div>
+                        <div class="servo-meta-val"><span class="servo-us-readout">1500 µs</span> · <span class="servo-duty-readout">7.50%</span> @ <span class="servo-freq-readout">50 Hz</span></div>
+                    </div>
+                </div>
+
+                <div class="servo-slider-row">
+                    <input type="range" class="styled-slider servo-slider" min="500" max="2500" step="1" value="1500">
+                    <div class="offset-control" style="width: 78px;">
+                        <input type="number" class="servo-us-input" min="200" max="4000" step="10" value="1500">
+                    </div>
+                    <span class="ctrl-label">µs</span>
+                </div>
+
+                <div class="servo-presets-row">
+                    <button class="action-btn outline servo-angle-btn" data-angle="0">0°</button>
+                    <button class="action-btn outline servo-angle-btn" data-angle="45">45°</button>
+                    <button class="action-btn outline servo-angle-btn" data-angle="90">90°</button>
+                    <button class="action-btn outline servo-angle-btn" data-angle="135">135°</button>
+                    <button class="action-btn outline servo-angle-btn" data-angle="180">180°</button>
+                    <div style="flex-grow: 1;"></div>
+                    <button class="action-btn outline servo-range-btn" data-min="1000" data-max="2000" title="Standard RC 1000-2000 µs">Std</button>
+                    <button class="action-btn outline servo-range-btn active" data-min="500" data-max="2500" title="Wide 180° 500-2500 µs">Wide</button>
+                </div>
+
+                <div class="servo-config-row">
+                    <span class="ctrl-label">Min µs</span>
+                    <div class="offset-control" style="width: 68px;">
+                        <input type="number" class="servo-min-input" min="200" max="2000" step="50" value="500">
+                    </div>
+                    <span class="ctrl-label">Max µs</span>
+                    <div class="offset-control" style="width: 68px;">
+                        <input type="number" class="servo-max-input" min="1000" max="4000" step="50" value="2500">
+                    </div>
+                    <span class="ctrl-label">Freq</span>
+                    <select class="compact-select servo-freq-select" style="width: 78px;">
+                        <option value="50" selected>50 Hz</option>
+                        <option value="100">100 Hz</option>
+                        <option value="200">200 Hz</option>
+                        <option value="333">333 Hz</option>
+                    </select>
+                </div>
+
+                <div class="servo-sweep-row control-bar">
+                    <button class="action-btn outline servo-sweep-btn">Auto Sweep</button>
+                    <span class="ctrl-label">Speed</span>
+                    <select class="compact-select servo-sweep-speed" style="width: 92px;">
+                        <option value="12">Slow</option>
+                        <option value="28" selected>Medium</option>
+                        <option value="60">Fast</option>
+                    </select>
+                    <div style="flex-grow: 1;"></div>
+                    <span class="servo-status-text">Output OFF (Hi-Z)</span>
+                </div>
+            </div>
+        </div>
     </div>
 
     <template id="pin-card-template">
@@ -828,7 +919,7 @@
             <div class="popup-menu settings-menu">
                 <div class="menu-item">
                     <label>Drive Strength</label>
-                    <select><option value="2">2 mA</option><option value="4">4 mA</option><option value="8">8 mA</option></select>
+                    <select><option value="2">2 mA</option><option value="4" selected>4 mA</option><option value="8">8 mA</option><option value="12">12 mA</option></select>
                 </div>
                 <div class="menu-item">
                     <label>PWM Frequency (Hz)</label>

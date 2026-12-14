@@ -1640,3 +1640,129 @@ body.is-dragging .card * { pointer-events: none; }
 .logic-export-vcd:hover {
     color: #ffffff;
 }
+
+/* Servo Tester App */
+.servo-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px;
+    height: 100%;
+    box-sizing: border-box;
+}
+
+.servo-pin-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.servo-pins {
+    display: flex;
+    gap: 4px;
+    flex: 1;
+}
+
+.servo-pin-btn {
+    flex: 1;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(34, 34, 42, 0.8);
+    color: #a0a0ab;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.servo-pin-btn:hover {
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.3);
+}
+
+.servo-pin-btn.active {
+    color: #ffd60a;
+    border-color: #ffd60a;
+    background: rgba(255, 214, 10, 0.14);
+}
+
+.servo-enable-btn {
+    min-width: 78px;
+}
+
+.servo-enable-btn.enabled {
+    color: #34c759 !important;
+    border-color: #34c759 !important;
+    background: rgba(52, 199, 89, 0.14) !important;
+}
+
+.servo-dial-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 10px 12px;
+    background: rgba(20, 20, 26, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+}
+
+.servo-readouts {
+    text-align: center;
+    margin-top: 2px;
+}
+
+.servo-angle-val {
+    font-size: 24px;
+    font-weight: 700;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+}
+
+.servo-meta-val {
+    font-family: "SFMono-Regular", Consolas, monospace;
+    font-size: 11px;
+    color: #a0a0ab;
+    margin-top: 2px;
+}
+
+.servo-slider-row,
+.servo-presets-row,
+.servo-config-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.servo-slider-row .servo-slider {
+    flex: 1;
+}
+
+.servo-presets-row .action-btn {
+    padding: 4px 10px;
+    font-size: 11px;
+}
+
+.servo-range-btn.active,
+.servo-sweep-btn.active {
+    color: #05d9e8 !important;
+    border-color: #05d9e8 !important;
+    background: rgba(5, 217, 232, 0.14) !important;
+}
+
+.servo-sweep-row {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.servo-status-text {
+    font-family: "SFMono-Regular", Consolas, monospace;
+    font-size: 11px;
+    color: #8e8e98;
+}
+
+.servo-status-text.active {
+    color: #34c759;
+}

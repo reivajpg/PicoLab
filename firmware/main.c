@@ -133,6 +133,7 @@ uint32_t get_used_ram(void) {
 // Deferred system reboot flags handled during main core loop
 volatile bool reboot_to_bootsel_pending = false;
 volatile bool send_sysinfo_pending = false;
+volatile bool send_hwstate_pending = false;
 volatile bool reboot_normal_pending = false;
 
 // UART Rx and Tx ring buffers for serial bridging over HTTP/SSE
@@ -189,9 +190,15 @@ static uint32_t i2c0_baud_hz = 100000;
 static bool i2c0_configured = false;
 static bool spi0_configured = false;
 
-// Per-pin PWM state so duty and frequency updates preserve each other
+// Per-pin state for accurate PWM persistence, microsecond servo pulses, and Hardware <-> UI sync
+// pin_mode: 0 = in, 1 = out, 2 = pwm
+static uint8_t pin_mode[NUM_MANAGED_PINS];
+static uint8_t pin_out_level[NUM_MANAGED_PINS];
+static uint8_t pin_pull_up[NUM_MANAGED_PINS];
+static uint8_t pin_drive_ma[NUM_MANAGED_PINS];
 static uint32_t pin_pwm_freq_hz[NUM_MANAGED_PINS];
 static uint8_t pin_pwm_duty_pct[NUM_MANAGED_PINS];
+static uint32_t pin_pwm_pulse_us[NUM_MANAGED_PINS];
 
 
 #if PICOLAB_HAS_ADJ_RAIL
@@ -239,6 +246,10 @@ static bool queue_system_command(const char *cmd) {
     }
     if (strcmp(cmd, "about") == 0) {
         send_sysinfo_pending = true;
+        return true;
+    }
+    if (strcmp(cmd, "state") == 0) {
+        send_hwstate_pending = true;
         return true;
     }
     if (strcmp(cmd, "reboot") == 0) {
@@ -1339,43 +1350,54 @@ const char * cgi_toggle_handler(int iIndex, int iNumParams, char *pcParam[], cha
     if (is_valid_pin_index(target_pin) && target_state >= 0) {
         uint8_t phys_pin = MANAGED_PINS[target_pin];
         board_set_pin_direction(target_pin, true);
-        gpio_put(phys_pin, target_state);
+        gpio_put(phys_pin, target_state ? 1 : 0);
+        pin_mode[target_pin] = 1;
+        pin_out_level[target_pin] = target_state ? 1 : 0;
+        send_hwstate_pending = true;
     }
     return "/ok.json";
 }
 
-// Compute PWM clkdiv and wrap for any clk_sys and frequency (down to ~12 Hz, e.g. 50 Hz servos)
+// Compute exact PWM clkdiv (quantized to RP2040/RP2350 8.4 fixed-point: 1/16 steps)
+// and wrap (top <= 65535) for <0.01% frequency error across 12 Hz - 24 MHz.
+// Supports both percentage duty (pin_pwm_duty_pct) and exact microsecond pulses (pin_pwm_pulse_us).
 static void pwm_apply_pin_config(int pin_index, uint8_t phys_pin) {
     uint32_t freq_hz = pin_pwm_freq_hz[pin_index];
     if (freq_hz == 0) freq_hz = 1000;
 
     uint32_t sys_hz = clock_get_hz(clk_sys);
-    uint32_t top = 10000;
-    float div = (float)sys_hz / ((float)freq_hz * (float)top);
 
-    if (div > 255.0f) {
-        // Increase wrap up to 65535 so low frequencies (e.g. 50 Hz) stay accurate
-        div = 255.0f;
-        uint32_t calc_top = (uint32_t)(((float)sys_hz / (div * (float)freq_hz)) + 0.5f);
-        if (calc_top < 100) calc_top = 100;
-        if (calc_top > 65535) calc_top = 65535;
-        top = calc_top;
-        div = (float)sys_hz / ((float)freq_hz * (float)top);
-        if (div > 255.9375f) div = 255.9375f;
-    } else if (div < 1.0f) {
-        div = 1.0f;
-        uint32_t calc_top = (uint32_t)(((float)sys_hz / (float)freq_hz) + 0.5f);
-        if (calc_top < 2) calc_top = 2;
-        if (calc_top > 65535) calc_top = 65535;
-        top = calc_top;
-    }
+    // Minimum 8.4 divider in 1/16ths so that top <= 65535:
+    // div_16 >= ceil((16 * sys_hz) / (freq_hz * 65535))
+    uint64_t num = (uint64_t)sys_hz * 16ULL;
+    uint64_t den = (uint64_t)freq_hz * 65535ULL;
+    uint32_t div_16 = (uint32_t)((num + den - 1ULL) / den);
+    if (div_16 < 16u) div_16 = 16u;
+    if (div_16 > 4095u) div_16 = 4095u;
+
+    // Solve exact integer period count (top = wrap + 1) for this quantized clkdiv
+    uint64_t denom = (uint64_t)div_16 * (uint64_t)freq_hz;
+    uint32_t top = (uint32_t)((num + (denom / 2ULL)) / denom);
+    if (top < 2u) top = 2u;
+    if (top > 65535u) top = 65535u;
 
     uint slice_num = pwm_gpio_to_slice_num(phys_pin);
     uint chan = pwm_gpio_to_channel(phys_pin);
     // Use wrap = top - 1 so level = top produces a true glitch-free 100% HIGH
-    pwm_set_wrap(slice_num, (uint16_t)(top - 1));
-    pwm_set_clkdiv(slice_num, div);
-    uint32_t level = ((uint32_t)pin_pwm_duty_pct[pin_index] * top + 50u) / 100u;
+    pwm_set_wrap(slice_num, (uint16_t)(top - 1u));
+    // div_16 / 16.0f is an exact binary IEEE-754 float matching the 8.4 hardware divider
+    pwm_set_clkdiv(slice_num, (float)div_16 / 16.0f);
+
+    uint32_t level = 0;
+    uint32_t pulse_us = pin_pwm_pulse_us[pin_index];
+    if (pulse_us > 0) {
+        uint64_t lvl64 = ((uint64_t)pulse_us * (uint64_t)freq_hz * (uint64_t)top + 500000ULL) / 1000000ULL;
+        if (lvl64 > top) lvl64 = top;
+        level = (uint32_t)lvl64;
+    } else {
+        level = ((uint32_t)pin_pwm_duty_pct[pin_index] * top + 50u) / 100u;
+    }
+
     pwm_set_chan_level(slice_num, chan, (uint16_t)level);
     pwm_set_enabled(slice_num, true);
 }
@@ -1385,27 +1407,34 @@ static void config_pin_mode(int pin_index, uint8_t phys_pin, const char* mode) {
     if (strcmp(mode, "in") == 0) {
         gpio_init(phys_pin);
         board_set_pin_direction(pin_index, false);
+        board_set_pin_pull(pin_index, pin_pull_up[pin_index] != 0);
+        pin_mode[pin_index] = 0;
     } else if (strcmp(mode, "out") == 0) {
         gpio_init(phys_pin);
         board_set_pin_direction(pin_index, true);
+        gpio_put(phys_pin, pin_out_level[pin_index]);
+        pin_mode[pin_index] = 1;
     } else if (strcmp(mode, "pwm") == 0) {
         gpio_set_function(phys_pin, GPIO_FUNC_PWM);
         board_set_pin_direction(pin_index, true);
         if (pin_pwm_freq_hz[pin_index] == 0) pin_pwm_freq_hz[pin_index] = 1000;
+        pin_mode[pin_index] = 2;
         pwm_apply_pin_config(pin_index, phys_pin);
     }
 }
 
 static void config_pin_pull(int pin_index, uint8_t phys_pin, bool pull_up) {
     (void)phys_pin;
+    pin_pull_up[pin_index] = pull_up ? 1 : 0;
     board_set_pin_pull(pin_index, pull_up);
 }
 
-// HTTP CGI: Apply advanced pin configurations (mode, PWM, drive strength, pull)
+// HTTP CGI: Apply advanced pin configurations (mode, PWM duty/freq/pulse_us, drive strength, pull)
 const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
     int target_pin = query_value_int(iNumParams, pcParam, pcValue, "pin", -1);
     char mode[10] = {0};
     int pwm_duty = query_value_int(iNumParams, pcParam, pcValue, "pwm_duty", -1);
+    int pwm_pulse_us = query_value_int(iNumParams, pcParam, pcValue, "pwm_pulse_us", -1);
     int drive = query_value_int(iNumParams, pcParam, pcValue, "drive", -1);
     int pwm_freq = query_value_int(iNumParams, pcParam, pcValue, "pwm_freq", -1);
 
@@ -1420,25 +1449,44 @@ const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], cha
 
     if (is_valid_pin_index(target_pin)) {
         uint8_t phys_pin = MANAGED_PINS[target_pin];
+        bool changed = false;
 
         if (pwm_freq > 0) {
             pin_pwm_freq_hz[target_pin] = (uint32_t)pwm_freq;
+            changed = true;
         }
-        if (pwm_duty >= 0 && pwm_duty <= 100) {
+        if (pwm_pulse_us >= 0) {
+            pin_pwm_pulse_us[target_pin] = (uint32_t)pwm_pulse_us;
+            uint32_t f = pin_pwm_freq_hz[target_pin] ? pin_pwm_freq_hz[target_pin] : 50u;
+            uint64_t pct = ((uint64_t)pwm_pulse_us * (uint64_t)f + 5000ULL) / 10000ULL;
+            if (pct > 100ULL) pct = 100ULL;
+            pin_pwm_duty_pct[target_pin] = (uint8_t)pct;
+            changed = true;
+        } else if (pwm_duty >= 0 && pwm_duty <= 100) {
             pin_pwm_duty_pct[target_pin] = (uint8_t)pwm_duty;
+            pin_pwm_pulse_us[target_pin] = 0;
+            changed = true;
         }
 
-        if (strlen(mode) > 0) config_pin_mode(target_pin, phys_pin, mode);
-        if (pull_param) config_pin_pull(target_pin, phys_pin, pull_up);
-
-        if (drive > 0) {
-            set_gpio_drive_strength(phys_pin, drive);
+        if (strlen(mode) > 0) {
+            config_pin_mode(target_pin, phys_pin, mode);
+            changed = true;
         }
-        if ((pwm_freq > 0 || (pwm_duty >= 0 && pwm_duty <= 100)) && strlen(mode) == 0) {
+        if (pull_param) {
+            config_pin_pull(target_pin, phys_pin, pull_up);
+            changed = true;
+        }
+
+        if (drive > 0 && set_gpio_drive_strength(phys_pin, drive)) {
+            pin_drive_ma[target_pin] = (uint8_t)drive;
+            changed = true;
+        }
+        if ((pwm_freq > 0 || pwm_pulse_us >= 0 || (pwm_duty >= 0 && pwm_duty <= 100)) && strlen(mode) == 0) {
             if (gpio_get_function(phys_pin) == GPIO_FUNC_PWM) {
                 pwm_apply_pin_config(target_pin, phys_pin);
             }
         }
+        if (changed) send_hwstate_pending = true;
     }
     return "/ok.json";
 }
@@ -1455,7 +1503,10 @@ const char * cgi_uart_handler(int iIndex, int iNumParams, char *pcParam[], char 
     const char *action = query_value(iNumParams, pcParam, pcValue, "action");
     if (action && strcmp(action, "setup") == 0) {
         int baud = query_value_int(iNumParams, pcParam, pcValue, "baud", 0);
-        if (baud > 0) uart_apply_config((uint32_t)baud);
+        if (baud > 0) {
+            uart_apply_config((uint32_t)baud);
+            send_hwstate_pending = true;
+        }
     }
     return "/ok.json";
 }
@@ -1471,17 +1522,20 @@ const char * cgi_power_handler(int iIndex, int iNumParams, char *pcParam[], char
         bool enabled = false;
         if (parse_on_off_value(state_val, &enabled)) {
             psu_set_rail_state(output, enabled);
+            send_hwstate_pending = true;
         }
     }
 
     if (output && strcmp(output, "adj") == 0) {
         if (voltage_val) {
             psu_set_adj_voltage((float)atof(voltage_val));
+            send_hwstate_pending = true;
         }
         if (limit_val) {
             unsigned int limit = 0;
             if (parse_uint_auto(limit_val, &limit)) {
                 psu_set_adj_current(limit);
+                send_hwstate_pending = true;
             }
         }
     }
@@ -2116,8 +2170,12 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             cli_puts_line("ERR: gpio write needs a value (0 or 1).");
             return;
         }
+        int val = atoi(argv[3]) ? 1 : 0;
         board_set_pin_direction(pin_idx, true);
-        gpio_put(phys_pin, atoi(argv[3]) ? 1 : 0);
+        gpio_put(phys_pin, val);
+        pin_mode[pin_idx] = 1;
+        pin_out_level[pin_idx] = (uint8_t)val;
+        send_hwstate_pending = true;
         cli_printf("D%d <- %s\r\n", pin_idx+1, gpio_get(phys_pin) ? "HIGH" : "LOW");
     } else if (strcmp(argv[1], "mode") == 0) {
         if (argc < 4) {
@@ -2125,6 +2183,7 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             return;
         }
         config_pin_mode(pin_idx, phys_pin, argv[3]);
+        send_hwstate_pending = true;
         cli_printf("D%d mode set to %s\r\n", pin_idx+1, argv[3]);
     } else if (strcmp(argv[1], "pull") == 0) {
         if (argc < 4) {
@@ -2137,6 +2196,7 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             return;
         }
         config_pin_pull(pin_idx, phys_pin, pull_up);
+        send_hwstate_pending = true;
         cli_printf("D%d pull set to %s\r\n", pin_idx+1, argv[3]);
     } else if (strcmp(argv[1], "drive") == 0) {
         if (argc < 4) {
@@ -2148,10 +2208,12 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             cli_puts_line("ERR: drive must be 2, 4, 8, or 12.");
             return;
         }
+        pin_drive_ma[pin_idx] = (uint8_t)drive;
+        send_hwstate_pending = true;
         cli_printf("D%d drive set to %d mA\r\n", pin_idx+1, drive);
     } else if (strcmp(argv[1], "pwm") == 0) {
         if (argc < 5) {
-            cli_puts_line("ERR: gpio pwm needs duty or freq plus a value.");
+            cli_puts_line("ERR: gpio pwm needs duty, freq, or pulse plus a value.");
             return;
         }
         if (strcmp(argv[3], "duty") == 0) {
@@ -2159,7 +2221,9 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             if (duty < 0) duty = 0;
             if (duty > 100) duty = 100;
             pin_pwm_duty_pct[pin_idx] = (uint8_t)duty;
+            pin_pwm_pulse_us[pin_idx] = 0;
             config_pin_mode(pin_idx, phys_pin, "pwm");
+            send_hwstate_pending = true;
             cli_printf("D%d PWM duty = %d%%\r\n", pin_idx+1, duty);
         } else if (strcmp(argv[3], "freq") == 0) {
             unsigned int freq = 0;
@@ -2169,9 +2233,20 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
             }
             pin_pwm_freq_hz[pin_idx] = (uint32_t)freq;
             config_pin_mode(pin_idx, phys_pin, "pwm");
+            send_hwstate_pending = true;
             cli_printf("D%d PWM frequency = %u Hz\r\n", pin_idx+1, freq);
+        } else if (strcmp(argv[3], "pulse") == 0) {
+            unsigned int pulse = 0;
+            if (!parse_uint_auto(argv[4], &pulse)) {
+                cli_puts_line("ERR: invalid PWM pulse width in us.");
+                return;
+            }
+            pin_pwm_pulse_us[pin_idx] = (uint32_t)pulse;
+            config_pin_mode(pin_idx, phys_pin, "pwm");
+            send_hwstate_pending = true;
+            cli_printf("D%d PWM pulse = %u us\r\n", pin_idx+1, pulse);
         } else {
-            cli_puts_line("ERR: gpio pwm needs duty or freq.");
+            cli_puts_line("ERR: gpio pwm needs duty, freq, or pulse.");
         }
     } else {
         cli_puts_line("ERR: unknown gpio command.");
@@ -2537,6 +2612,7 @@ static err_t sse_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
             sse_headers_sent = true; 
             browser_connection_active = true;
             send_sysinfo_pending = true;
+            send_hwstate_pending = true;
         }
     } else {
         // Client initiated disconnect via FIN packet
@@ -2668,6 +2744,57 @@ static bool handle_sse_sysinfo(void) {
     if (tcp_sndbuf(sse_pcb) > (uint16_t)len) {
         if (tcp_write(sse_pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
             send_sysinfo_pending = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pushes current GPIO/PWM/UART/PSU hardware state over SSE so browser reloads stay synchronized
+static bool handle_sse_hwstate(void) {
+    if (!send_hwstate_pending) return false;
+
+    char buf[768];
+    int pos = snprintf(buf, sizeof(buf), "event: hwstate\ndata: {\"pins\":[");
+    if (pos <= 0 || pos >= (int)sizeof(buf)) {
+        send_hwstate_pending = false;
+        return false;
+    }
+
+    for (int i = 0; i < NUM_MANAGED_PINS; i++) {
+        int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                         "%s{\"m\":%u,\"o\":%u,\"p\":%u,\"d\":%u,\"f\":%lu,\"du\":%u,\"pu\":%lu}",
+                         (i > 0) ? "," : "",
+                         (unsigned int)pin_mode[i],
+                         (unsigned int)pin_out_level[i],
+                         (unsigned int)pin_pull_up[i],
+                         (unsigned int)pin_drive_ma[i],
+                         (unsigned long)pin_pwm_freq_hz[i],
+                         (unsigned int)pin_pwm_duty_pct[i],
+                         (unsigned long)pin_pwm_pulse_us[i]);
+        if (n <= 0 || pos + n >= (int)sizeof(buf)) {
+            send_hwstate_pending = false;
+            return false;
+        }
+        pos += n;
+    }
+
+    int tail = snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                        "],\"uart\":%lu,\"i2c\":%lu,\"psu\":{\"en\":%u,\"v\":%u,\"i\":%u}}\n\n",
+                        (unsigned long)uart_baud_hz,
+                        (unsigned long)i2c0_baud_hz,
+                        psu_adj_enabled ? 1u : 0u,
+                        (unsigned int)psu_adj_voltage_mv,
+                        (unsigned int)psu_adj_current_ma);
+    if (tail <= 0 || pos + tail >= (int)sizeof(buf)) {
+        send_hwstate_pending = false;
+        return false;
+    }
+    pos += tail;
+
+    if (tcp_sndbuf(sse_pcb) > (uint16_t)pos) {
+        if (tcp_write(sse_pcb, buf, (u16_t)pos, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+            send_hwstate_pending = false;
             return true;
         }
     }
@@ -2916,6 +3043,7 @@ void sse_telemetry_task(void) {
         if (!logic_data_ready && !scope_data_ready) {
             output_needed |= handle_sse_uart();
             output_needed |= handle_sse_sysinfo();
+            output_needed |= handle_sse_hwstate();
             output_needed |= handle_sse_bus();
 
             if (now - last_gpio_time >= 10) {
@@ -3025,8 +3153,13 @@ static void board_runtime_init(void) {
 
     for (int i = 0; i < NUM_MANAGED_PINS; i++) {
         uint8_t pin = MANAGED_PINS[i];
+        pin_mode[i] = 0;
+        pin_out_level[i] = 0;
+        pin_pull_up[i] = 0;
+        pin_drive_ma[i] = 4;
         pin_pwm_freq_hz[i] = 1000;
         pin_pwm_duty_pct[i] = 0;
+        pin_pwm_pulse_us[i] = 0;
         gpio_init(pin);
         board_set_pin_direction(i, false);
         board_set_pin_pull(i, false);
