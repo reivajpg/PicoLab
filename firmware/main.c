@@ -155,10 +155,27 @@ static int cli_rx_len = 0;
 static void cli_write_all(const char *data, size_t len);
 static bool parse_uint_auto(const char *text, unsigned int *value);
 
-// Server-Sent Events (SSE) state
-struct tcp_pcb *sse_pcb = NULL;                         // Active TCP connection for the SSE stream
-static bool sse_headers_sent = false;                   // Tracks if initial HTTP response headers were sent
-static volatile bool browser_connection_active = false; // True if a client dashboard is currently connected
+// Server-Sent Events (SSE) multi-client state (prevents multi-tab 3s TCP RST ping-pong)
+#define MAX_SSE_CLIENTS 3
+#define SSE_HANDSHAKE_TIMEOUT_MS 10000
+#define SSE_STALL_POLL_LIMIT 3
+
+typedef struct {
+    struct tcp_pcb *pcb;
+    bool headers_sent;
+    bool send_sysinfo;
+    bool send_hwstate;
+    uint32_t accepted_ms;
+    uint8_t stalled_polls;
+    uint8_t logic_state;
+    size_t logic_raw_pos;
+    uint32_t logic_gen;
+    uint32_t logic_seq_seen;
+} sse_client_t;
+
+static sse_client_t sse_clients[MAX_SSE_CLIENTS];       // Active TCP connections for SSE streams
+static uint32_t logic_capture_seq = 0;                  // Incremented per completed logic capture
+static volatile bool browser_connection_active = false; // True if at least one dashboard is connected
 // Tracks the active HTTP POST connection (used for UART TX routing)
 static void *current_post_connection = NULL;
 // Buffer and flag for queuing I2C/SPI transaction results to send via SSE
@@ -2580,71 +2597,225 @@ static const tCGI cgi_handlers[] = {
     {"/spi", cgi_spi_handler}
 };
 
-// Server-Sent Events (SSE) streaming engine for pushing real-time scope/telemetry data
+// Server-Sent Events (SSE) multi-client streaming engine for pushing real-time scope/telemetry data
 
-// Resets internal state tracking when TCP SSE connection fails or closes
-static void sse_err_cb(void *arg, err_t err) {
-    (void) arg;
-    (void) err;
-    sse_pcb = NULL; 
-    sse_headers_sent = false;
-    browser_connection_active = false;
+// Stops orphaned Core 1 scope/logic captures once all browser SSE clients have disconnected
+static void sse_stop_orphan_captures_if_idle(void) {
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL) return;
+    }
+
+    if (scope_running || scope_data_ready) {
+        scope_running = false;
+        scope_rearm_requested = false;
+        scope_data_ready = false;
+        scope_triggered = false;
+        __dmb();
+        scope_stop_requested = true;
+    }
+    if (logic_running || logic_data_ready) {
+        logic_running = false;
+        logic_rearm_requested = false;
+        logic_data_ready = false;
+        logic_triggered = false;
+    }
 }
 
-// Handles incoming client packets on SSE connection port
-static err_t sse_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
-    (void) arg;
+static void sse_update_browser_active(void) {
+    bool active = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent) {
+            active = true;
+            break;
+        }
+    }
+    browser_connection_active = active;
+}
+
+static void sse_client_clear(sse_client_t *c) {
+    memset(c, 0, sizeof(*c));
+    sse_update_browser_active();
+    sse_stop_orphan_captures_if_idle();
+}
+
+// Closes or aborts a client slot safely after detaching callbacks. Returns true if tcp_abort() was called.
+static bool sse_close_slot(sse_client_t *c, bool abort_conn) {
+    struct tcp_pcb *pcb = c->pcb;
+    bool aborted = false;
+    if (pcb != NULL) {
+        tcp_arg(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
+        c->pcb = NULL;
+        if (abort_conn) {
+            tcp_abort(pcb);
+            aborted = true;
+        } else if (tcp_close(pcb) != ERR_OK) {
+            tcp_abort(pcb);
+            aborted = true;
+        }
+    }
+    sse_client_clear(c);
+    return aborted;
+}
+
+// Resets internal state tracking when a TCP SSE connection fails or resets
+static void sse_err_cb(void *arg, err_t err) {
     (void) err;
+    sse_client_t *c = (sse_client_t *)arg;
+    if (c != NULL) {
+        // lwIP has already freed the PCB before invoking tcp_err
+        c->pcb = NULL;
+        sse_client_clear(c);
+    }
+}
+
+// Periodic poll callback (5 s) to evict stalled or half-opened zombie SSE connections
+static err_t sse_poll_cb(void *arg, struct tcp_pcb *tpcb) {
+    sse_client_t *c = (sse_client_t *)arg;
+    if (c == NULL || c->pcb != tpcb) {
+        tcp_arg(tpcb, NULL);
+        tcp_err(tpcb, NULL);
+        tcp_recv(tpcb, NULL);
+        tcp_poll(tpcb, NULL, 0);
+        tcp_abort(tpcb);
+        return ERR_ABRT;
+    }
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (!c->headers_sent) {
+        if ((uint32_t)(now - c->accepted_ms) > SSE_HANDSHAKE_TIMEOUT_MS) {
+            sse_close_slot(c, true);
+            return ERR_ABRT;
+        }
+        return ERR_OK;
+    }
+
+    if (tcp_sndbuf(tpcb) < 128) {
+        c->stalled_polls++;
+        if (c->stalled_polls >= SSE_STALL_POLL_LIMIT) {
+            sse_close_slot(c, true);
+            return ERR_ABRT;
+        }
+    } else {
+        c->stalled_polls = 0;
+    }
+    return ERR_OK;
+}
+
+// Handles incoming client packets on an SSE connection
+static err_t sse_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
+    (void) err;
+    sse_client_t *c = (sse_client_t *)arg;
+    if (c == NULL || c->pcb != tpcb) {
+        if (p != NULL) {
+            tcp_recved(tpcb, p->tot_len);
+            pbuf_free(p);
+        }
+        tcp_arg(tpcb, NULL);
+        tcp_err(tpcb, NULL);
+        tcp_recv(tpcb, NULL);
+        tcp_poll(tpcb, NULL, 0);
+        if (tcp_close(tpcb) != ERR_OK) {
+            tcp_abort(tpcb);
+            return ERR_ABRT;
+        }
+        return ERR_OK;
+    }
+
     if (p != NULL) {
         tcp_recved(tpcb, p->tot_len);
         pbuf_free(p);
-        
+
         // Transmit required HTTP headers exactly once upon new connection
-        if (!sse_headers_sent) {
-            const char *sse_headers = 
+        if (!c->headers_sent) {
+            const char *sse_headers =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
                 "Cache-Control: no-cache\r\n"
                 "Connection: keep-alive\r\n"
                 "Access-Control-Allow-Origin: *\r\n\r\n";
-            tcp_write(tpcb, sse_headers, strlen(sse_headers), TCP_WRITE_FLAG_COPY);
-            tcp_output(tpcb);
-            sse_headers_sent = true; 
-            browser_connection_active = true;
-            send_sysinfo_pending = true;
-            send_hwstate_pending = true;
+            if (tcp_write(tpcb, sse_headers, (u16_t)strlen(sse_headers), TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                tcp_output(tpcb);
+                c->headers_sent = true;
+                c->send_sysinfo = true;
+                c->send_hwstate = true;
+                c->logic_seq_seen = logic_capture_seq;
+                sse_update_browser_active();
+            }
         }
     } else {
         // Client initiated disconnect via FIN packet
-        tcp_close(tpcb);
-        sse_pcb = NULL;
-        sse_headers_sent = false;
-        browser_connection_active = false;
+        bool aborted = sse_close_slot(c, false);
+        return aborted ? ERR_ABRT : ERR_OK;
     }
     return ERR_OK;
 }
-
-static uint32_t sse_connection_id = 0;
 
 // Callback fired by lwIP when a new TCP client connects to SSE server
 static err_t sse_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
     (void) arg;
-    (void) err;
-    if (sse_pcb != NULL) {
-        tcp_abort(sse_pcb);
+    if (err != ERR_OK || newpcb == NULL) {
+        return ERR_VAL;
     }
-    sse_pcb = newpcb; 
-    sse_headers_sent = false; 
-    browser_connection_active = false;
-    sse_connection_id++;
-    tcp_nagle_disable(newpcb); 
+
+    sse_client_t *slot = NULL;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb == NULL) {
+            slot = &sse_clients[i];
+            break;
+        }
+    }
+
+    // If all slots are occupied, evict an unready slot first, otherwise the oldest connection
+    if (slot == NULL) {
+        slot = &sse_clients[0];
+        for (int i = 1; i < MAX_SSE_CLIENTS; i++) {
+            bool slot_unready = !slot->headers_sent;
+            bool cand_unready = !sse_clients[i].headers_sent;
+            if (cand_unready && !slot_unready) {
+                slot = &sse_clients[i];
+            } else if (cand_unready == slot_unready &&
+                       (int32_t)(sse_clients[i].accepted_ms - slot->accepted_ms) < 0) {
+                slot = &sse_clients[i];
+            }
+        }
+        sse_close_slot(slot, true);
+    }
+
+    memset(slot, 0, sizeof(*slot));
+    slot->pcb = newpcb;
+    slot->accepted_ms = to_ms_since_boot(get_absolute_time());
+    slot->logic_seq_seen = logic_capture_seq;
+
+    tcp_nagle_disable(newpcb);
+    tcp_arg(newpcb, slot);
     tcp_err(newpcb, sse_err_cb);
     tcp_recv(newpcb, sse_recv_cb);
+    tcp_poll(newpcb, sse_poll_cb, 10); // Poll every 5 seconds
     return ERR_OK;
+}
+
+// Broadcasts a formatted SSE payload to every ready client with available TCP send buffer
+static bool sse_broadcast_frame(const char *buf, size_t len, bool *client_dirty) {
+    bool any_sent = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        sse_client_t *c = &sse_clients[i];
+        if (c->pcb == NULL || !c->headers_sent) continue;
+        if (tcp_sndbuf(c->pcb) >= (uint16_t)len) {
+            if (tcp_write(c->pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                client_dirty[i] = true;
+                any_sent = true;
+            }
+        }
+    }
+    return any_sent;
 }
 
 // Starts the TCP listener for the live telemetry datastream
 void sse_server_init(void) {
+    memset(sse_clients, 0, sizeof(sse_clients));
     struct tcp_pcb *pcb = tcp_new();
     tcp_bind(pcb, IP_ADDR_ANY, 8080);
     pcb = tcp_listen(pcb);
@@ -2652,7 +2823,7 @@ void sse_server_init(void) {
 }
 
 // Pushes buffered incoming hardware UART bytes up to browser UI
-static bool handle_sse_uart(void) {
+static bool handle_sse_uart(bool *client_dirty) {
     if (!has_new_uart_data) return false;
 
     char buf[512];
@@ -2683,26 +2854,31 @@ static bool handle_sse_uart(void) {
     }
     snprintf(buf + pos, sizeof(buf) - (size_t)pos, "\"}\n\n");
 
-    if (tcp_sndbuf(sse_pcb) > strlen(buf)) {
-        err_t err = tcp_write(sse_pcb, buf, strlen(buf), TCP_WRITE_FLAG_COPY);
-        if (err == ERR_OK) {
-            int remaining = uart_rx_len - chars_to_process;
-            if (remaining > 0) {
-                memmove(uart_rx_buffer, uart_rx_buffer + chars_to_process, (size_t)remaining);
-                uart_rx_len = remaining;
-            } else {
-                has_new_uart_data = false;
-                uart_rx_len = 0;
-            }
-            return true;
+    size_t msg_len = strlen(buf);
+    if (sse_broadcast_frame(buf, msg_len, client_dirty)) {
+        int remaining = uart_rx_len - chars_to_process;
+        if (remaining > 0) {
+            memmove(uart_rx_buffer, uart_rx_buffer + chars_to_process, (size_t)remaining);
+            uart_rx_len = remaining;
+        } else {
+            has_new_uart_data = false;
+            uart_rx_len = 0;
         }
+        return true;
     }
     return false;
 }
 
-// Sends complete system health/stats JSON over SSE event stream
-static bool handle_sse_sysinfo(void) {
-    if (!send_sysinfo_pending) return false;
+// Sends complete system health/stats JSON over SSE event stream to clients that need it
+static bool handle_sse_sysinfo(bool *client_dirty) {
+    bool any_pending = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent && sse_clients[i].send_sysinfo) {
+            any_pending = true;
+            break;
+        }
+    }
+    if (!any_pending) return false;
 
 #ifndef SYSINFO_BASE
 #define SYSINFO_BASE 0x40000000
@@ -2737,27 +2913,40 @@ static bool handle_sse_sysinfo(void) {
         (unsigned int)MAX_LOGIC_SAMPLES, ip4addr_ntoa(&ipaddr));
 
     if (len <= 0 || len >= (int)sizeof(buf)) {
-        send_sysinfo_pending = false;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) sse_clients[i].send_sysinfo = false;
         return false;
     }
 
-    if (tcp_sndbuf(sse_pcb) > (uint16_t)len) {
-        if (tcp_write(sse_pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-            send_sysinfo_pending = false;
-            return true;
+    bool any_sent = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        sse_client_t *c = &sse_clients[i];
+        if (c->pcb == NULL || !c->headers_sent || !c->send_sysinfo) continue;
+        if (tcp_sndbuf(c->pcb) > (uint16_t)len) {
+            if (tcp_write(c->pcb, buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                c->send_sysinfo = false;
+                client_dirty[i] = true;
+                any_sent = true;
+            }
         }
     }
-    return false;
+    return any_sent;
 }
 
-// Pushes current GPIO/PWM/UART/PSU hardware state over SSE so browser reloads stay synchronized
-static bool handle_sse_hwstate(void) {
-    if (!send_hwstate_pending) return false;
+// Pushes current GPIO/PWM/UART/PSU hardware state over SSE so browser reloads and multiple tabs stay synchronized
+static bool handle_sse_hwstate(bool *client_dirty) {
+    bool any_pending = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent && sse_clients[i].send_hwstate) {
+            any_pending = true;
+            break;
+        }
+    }
+    if (!any_pending) return false;
 
     char buf[768];
     int pos = snprintf(buf, sizeof(buf), "event: hwstate\ndata: {\"pins\":[");
     if (pos <= 0 || pos >= (int)sizeof(buf)) {
-        send_hwstate_pending = false;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) sse_clients[i].send_hwstate = false;
         return false;
     }
 
@@ -2773,7 +2962,7 @@ static bool handle_sse_hwstate(void) {
                          (unsigned int)pin_pwm_duty_pct[i],
                          (unsigned long)pin_pwm_pulse_us[i]);
         if (n <= 0 || pos + n >= (int)sizeof(buf)) {
-            send_hwstate_pending = false;
+            for (int k = 0; k < MAX_SSE_CLIENTS; k++) sse_clients[k].send_hwstate = false;
             return false;
         }
         pos += n;
@@ -2787,39 +2976,42 @@ static bool handle_sse_hwstate(void) {
                         (unsigned int)psu_adj_voltage_mv,
                         (unsigned int)psu_adj_current_ma);
     if (tail <= 0 || pos + tail >= (int)sizeof(buf)) {
-        send_hwstate_pending = false;
+        for (int k = 0; k < MAX_SSE_CLIENTS; k++) sse_clients[k].send_hwstate = false;
         return false;
     }
     pos += tail;
 
-    if (tcp_sndbuf(sse_pcb) > (uint16_t)pos) {
-        if (tcp_write(sse_pcb, buf, (u16_t)pos, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-            send_hwstate_pending = false;
-            return true;
+    bool any_sent = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        sse_client_t *c = &sse_clients[i];
+        if (c->pcb == NULL || !c->headers_sent || !c->send_hwstate) continue;
+        if (tcp_sndbuf(c->pcb) > (uint16_t)pos) {
+            if (tcp_write(c->pcb, buf, (u16_t)pos, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                c->send_hwstate = false;
+                client_dirty[i] = true;
+                any_sent = true;
+            }
         }
     }
-    return false;
+    return any_sent;
 }
 
 // Transmits real-time GPIO and PSU states to sync the web UI indicators
-static bool handle_sse_gpio(void) {
+static bool handle_sse_gpio(bool *client_dirty) {
     psu_refresh_telemetry();
     char buf[128];
     int pos = snprintf(buf, sizeof(buf), "data: %04X%04X%04X%04X%04X%04X%04X%04X%04X\n\n", 
                     shared_analog[0], shared_analog[1], shared_analog[2], shared_analog[3],
                     shared_psu_mock[0], shared_psu_mock[1], shared_psu_mock[2], shared_psu_mock[3],
                     shared_digital);
+    if (pos <= 0 || pos >= (int)sizeof(buf)) return false;
 
-    if (tcp_sndbuf(sse_pcb) > (uint16_t)pos) {
-        tcp_write(sse_pcb, buf, (u16_t)pos, TCP_WRITE_FLAG_COPY);
-        return true;
-    }
-    return false;
+    return sse_broadcast_frame(buf, (size_t)pos, client_dirty);
 }
 
 // Formats binary oscilloscope capture data into Base64 directly inside the SSE buffer
 // (avoids an extra ~10.7 KB static b64_buf and eliminates a full-frame string copy).
-static bool handle_sse_scope(void) {
+static bool handle_sse_scope(bool *client_dirty) {
     if (!scope_data_ready) return false;
     __dmb();
 
@@ -2829,12 +3021,25 @@ static bool handle_sse_scope(void) {
     if (captured_samples < 0) captured_samples = 0;
     if (captured_samples > MAX_SCOPE_SAMPLES) captured_samples = MAX_SCOPE_SAMPLES;
 
+    size_t raw_bytes = (size_t)(captured_samples * 2);
+    size_t b64_max_len = ((raw_bytes + 2) / 3) * 4;
+    size_t est_total_len = b64_max_len + 80;
+
+    // Skip Base64 encoding if no client currently has TCP send-buffer room
+    bool any_room = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent &&
+            tcp_sndbuf(sse_clients[i].pcb) >= (uint16_t)est_total_len) {
+            any_room = true;
+            break;
+        }
+    }
+    if (!any_room) return false;
+
     int prefix_len = snprintf(sse_out_buf, sizeof(sse_out_buf),
         "event: scope\ndata: {\"ch\":%d,\"tb\":%.6g,\"mask\":%d,\"data\":\"",
         scope_captured_trig_ch, (double)scope_captured_timebase_ms, scope_captured_active_mask);
 
-    size_t raw_bytes = (size_t)(captured_samples * 2);
-    size_t b64_max_len = ((raw_bytes + 2) / 3) * 4;
     if (prefix_len <= 0 || (size_t)prefix_len + b64_max_len + 6 > sizeof(sse_out_buf)) {
         scope_triggered = false;
         __dmb();
@@ -2855,33 +3060,23 @@ static bool handle_sse_scope(void) {
 
     int total_len = prefix_len + (int)b64_len + suffix_len;
 
-    if (tcp_sndbuf(sse_pcb) >= (uint16_t)total_len) {
-        err_t err = tcp_write(sse_pcb, sse_out_buf, (u16_t)total_len, TCP_WRITE_FLAG_COPY);
-
-        if (err == ERR_OK) {
-            // Update running/triggered flags BEFORE clearing scope_data_ready so Core 1 never observes stale state
-            if (scope_captured_mode == 1) {
-                scope_running = false;
-                scope_triggered = false;
-            } else {
-                scope_triggered = false;
-            }
-            __dmb();
-            scope_data_ready = false; 
-            return true;
-        } else if (err == ERR_MEM) {
-            return false; 
+    if (sse_broadcast_frame(sse_out_buf, (size_t)total_len, client_dirty)) {
+        // Update running/triggered flags BEFORE clearing scope_data_ready so Core 1 never observes stale state
+        if (scope_captured_mode == 1) {
+            scope_running = false;
+            scope_triggered = false;
         } else {
             scope_triggered = false;
-            __dmb();
-            scope_data_ready = false;
         }
+        __dmb();
+        scope_data_ready = false;
+        return true;
     }
     return false;
 }
 
 // Queues async I2C/SPI transactions results back to the browser
-static bool handle_sse_bus(void) {
+static bool handle_sse_bus(bool *client_dirty) {
     if (!bus_event_pending) return false;
 
     char evt_buf[640];
@@ -2891,11 +3086,9 @@ static bool handle_sse_bus(void) {
         return false;
     }
 
-    if (tcp_sndbuf(sse_pcb) >= (uint16_t)len) {
-        if (tcp_write(sse_pcb, evt_buf, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-            bus_event_pending = false;
-            return true;
-        }
+    if (sse_broadcast_frame(evt_buf, (size_t)len, client_dirty)) {
+        bus_event_pending = false;
+        return true;
     }
     return false;
 }
@@ -2924,138 +3117,185 @@ static size_t rle_encode_chunk(const volatile uint8_t *raw_data, size_t raw_len,
 }
 
 // Streams logic analyzer captures over SSE using on-the-fly RLE compression and
-// TCP send-buffer pacing (eliminates 80 KB static rle_buf and artificial 5 ms stalls).
-static bool handle_sse_logic(void) {
-    static int send_state = 0;
-    static size_t raw_pos = 0;
-    static uint32_t send_generation = 0;
-    static uint32_t active_conn_id = 0;
+// TCP send-buffer pacing across all active SSE clients (eliminates 80 KB static rle_buf).
+static bool handle_sse_logic(bool *client_dirty) {
+    static bool prev_logic_ready = false;
     static uint8_t chunk_buf[768]; // 384 RLE pairs; divisible by 3 -> no mid-stream Base64 padding
-    static size_t chunk_len = 0;
     static char b64_buf[1028];     // ((768 + 2) / 3) * 4 + 1 = 1025
     static char sse_buf[1088];     // "event: logic_data\ndata: " (24) + 1024 + "\n\n" (2) + NUL
 
     if (!logic_data_ready) {
-        send_state = 0;
-        raw_pos = 0;
-        chunk_len = 0;
+        prev_logic_ready = false;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+            sse_clients[i].logic_state = 0;
+            sse_clients[i].logic_raw_pos = 0;
+        }
         return false;
     }
 
-    // If the browser reconnected mid-transfer, restart cleanly from logic_start
-    if (send_state != 0 && active_conn_id != sse_connection_id) {
-        send_state = 0;
-        raw_pos = 0;
-        chunk_len = 0;
+    if (!prev_logic_ready) {
+        prev_logic_ready = true;
+        logic_capture_seq++;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+            sse_clients[i].logic_state = 0;
+            sse_clients[i].logic_raw_pos = 0;
+        }
     }
 
     bool wrote_any = false;
+    bool any_still_pending = false;
 
-    if (send_state == 0) {
-        send_generation = logic_generation;
-        active_conn_id = sse_connection_id;
-        raw_pos = 0;
-        chunk_len = 0;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        sse_client_t *c = &sse_clients[i];
+        if (c->pcb == NULL || !c->headers_sent) continue;
+        if (c->logic_seq_seen == logic_capture_seq) continue;
 
-        const char *start_evt = "event: logic_start\ndata: {}\n\n";
-        size_t start_len = strlen(start_evt);
-        if (tcp_sndbuf(sse_pcb) < (uint16_t)start_len) {
-            return false;
-        }
-        if (tcp_write(sse_pcb, start_evt, (u16_t)start_len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
-            return false;
-        }
-        send_state = 1;
-        wrote_any = true;
-    }
+        if (c->logic_state == 0) {
+            c->logic_gen = logic_generation;
+            c->logic_raw_pos = 0;
 
-    if (send_state == 1) {
-        // Send up to 4 chunks per loop iteration while TCP send buffer has room
-        for (int burst = 0; burst < 4; burst++) {
-            if (chunk_len == 0) {
-                if (raw_pos >= MAX_LOGIC_SAMPLES) {
-                    send_state = 2;
-                    break;
-                }
-                chunk_len = rle_encode_chunk(logic_buffer, MAX_LOGIC_SAMPLES, &raw_pos,
-                                             chunk_buf, sizeof(chunk_buf));
-                if (chunk_len == 0) {
-                    send_state = 2;
-                    break;
-                }
+            const char *start_evt = "event: logic_start\ndata: {}\n\n";
+            size_t start_len = strlen(start_evt);
+            if (tcp_sndbuf(c->pcb) < (uint16_t)start_len) {
+                any_still_pending = true;
+                continue;
             }
-
-            size_t b64_chunk_size = ((chunk_len + 2) / 3) * 4;
-            if (tcp_sndbuf(sse_pcb) < (uint16_t)(b64_chunk_size + 32)) {
-                return wrote_any;
+            if (tcp_write(c->pcb, start_evt, (u16_t)start_len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+                any_still_pending = true;
+                continue;
             }
-
-            base64_encode(chunk_buf, chunk_len, b64_buf);
-            int len = snprintf(sse_buf, sizeof(sse_buf), "event: logic_data\ndata: %s\n\n", b64_buf);
-            if (len <= 0 || len >= (int)sizeof(sse_buf)) {
-                send_state = 2;
-                break;
-            }
-
-            if (tcp_write(sse_pcb, sse_buf, (u16_t)len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
-                return wrote_any;
-            }
-
-            chunk_len = 0;
+            c->logic_state = 1;
+            client_dirty[i] = true;
             wrote_any = true;
+        }
 
-            if (raw_pos >= MAX_LOGIC_SAMPLES) {
-                send_state = 2;
-                break;
+        if (c->logic_state == 1) {
+            for (int burst = 0; burst < 4; burst++) {
+                if (c->logic_raw_pos >= MAX_LOGIC_SAMPLES) {
+                    c->logic_state = 2;
+                    break;
+                }
+
+                size_t prev_pos = c->logic_raw_pos;
+                size_t chunk_len = rle_encode_chunk(logic_buffer, MAX_LOGIC_SAMPLES, &c->logic_raw_pos,
+                                                    chunk_buf, sizeof(chunk_buf));
+                if (chunk_len == 0) {
+                    c->logic_state = 2;
+                    break;
+                }
+
+                size_t b64_chunk_size = ((chunk_len + 2) / 3) * 4;
+                if (tcp_sndbuf(c->pcb) < (uint16_t)(b64_chunk_size + 32)) {
+                    c->logic_raw_pos = prev_pos;
+                    break;
+                }
+
+                base64_encode(chunk_buf, chunk_len, b64_buf);
+                int len = snprintf(sse_buf, sizeof(sse_buf), "event: logic_data\ndata: %s\n\n", b64_buf);
+                if (len <= 0 || len >= (int)sizeof(sse_buf)) {
+                    c->logic_state = 2;
+                    break;
+                }
+
+                if (tcp_write(c->pcb, sse_buf, (u16_t)len, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+                    c->logic_raw_pos = prev_pos;
+                    break;
+                }
+
+                client_dirty[i] = true;
+                wrote_any = true;
+
+                if (c->logic_raw_pos >= MAX_LOGIC_SAMPLES) {
+                    c->logic_state = 2;
+                    break;
+                }
             }
+        }
+
+        if (c->logic_state == 2) {
+            char end_evt[128];
+            int len = snprintf(end_evt, sizeof(end_evt),
+                               "event: logic_end\ndata: {\"rate\":%.0f,\"generation\":%u}\n\n",
+                               (double)logic_sample_rate_hz, c->logic_gen);
+            if (len > 0 && len < (int)sizeof(end_evt) && tcp_sndbuf(c->pcb) >= (uint16_t)len) {
+                if (tcp_write(c->pcb, end_evt, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                    c->logic_state = 0;
+                    c->logic_raw_pos = 0;
+                    c->logic_seq_seen = logic_capture_seq;
+                    client_dirty[i] = true;
+                    wrote_any = true;
+                }
+            }
+        }
+
+        if (c->logic_seq_seen != logic_capture_seq) {
+            any_still_pending = true;
         }
     }
 
-    if (send_state == 2) {
-        char end_evt[128];
-        int len = snprintf(end_evt, sizeof(end_evt),
-                           "event: logic_end\ndata: {\"rate\":%.0f,\"generation\":%u}\n\n",
-                           (double)logic_sample_rate_hz, send_generation);
-        if (len > 0 && len < (int)sizeof(end_evt) && tcp_sndbuf(sse_pcb) >= (uint16_t)len) {
-            if (tcp_write(sse_pcb, end_evt, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-                send_state = 0;
-                raw_pos = 0;
-                chunk_len = 0;
-                logic_data_ready = false;
-                wrote_any = true;
-            }
-        }
+    if (!any_still_pending) {
+        logic_data_ready = false;
+        prev_logic_ready = false;
     }
 
     return wrote_any;
 }
 
-// Telemetry poll loop for organizing SSE data streams
+// Telemetry poll loop for organizing SSE data streams across all connected browser tabs
 void sse_telemetry_task(void) {
     static uint32_t last_gpio_time = 0;
     uint32_t now = to_ms_since_boot(get_absolute_time());
     hw_uart_rx_task();
 
-    if (sse_pcb != NULL && sse_headers_sent) {
-        bool output_needed = false;
+    bool any_ready = false;
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent) {
+            any_ready = true;
+            break;
+        }
+    }
+    if (!any_ready) return;
 
-        // Pause non-critical updates during heavy logic or scope streams to avoid buffer starves
-        if (!logic_data_ready && !scope_data_ready) {
-            output_needed |= handle_sse_uart();
-            output_needed |= handle_sse_sysinfo();
-            output_needed |= handle_sse_hwstate();
-            output_needed |= handle_sse_bus();
-
-            if (now - last_gpio_time >= 10) {
-                last_gpio_time = now;
-                output_needed |= handle_sse_gpio();
+    // Fan out global state/info change triggers to all ready SSE clients
+    if (send_sysinfo_pending) {
+        send_sysinfo_pending = false;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+            if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent) {
+                sse_clients[i].send_sysinfo = true;
             }
         }
+    }
+    if (send_hwstate_pending) {
+        send_hwstate_pending = false;
+        for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+            if (sse_clients[i].pcb != NULL && sse_clients[i].headers_sent) {
+                sse_clients[i].send_hwstate = true;
+            }
+        }
+    }
 
-        output_needed |= handle_sse_scope();
-        output_needed |= handle_sse_logic();
+    bool client_dirty[MAX_SSE_CLIENTS] = {false};
 
-        if (output_needed) tcp_output(sse_pcb);
+    // Pause non-critical updates during heavy logic or scope streams to avoid buffer starves
+    if (!logic_data_ready && !scope_data_ready) {
+        handle_sse_uart(client_dirty);
+        handle_sse_sysinfo(client_dirty);
+        handle_sse_hwstate(client_dirty);
+        handle_sse_bus(client_dirty);
+
+        if (now - last_gpio_time >= 10) {
+            last_gpio_time = now;
+            handle_sse_gpio(client_dirty);
+        }
+    }
+
+    handle_sse_scope(client_dirty);
+    handle_sse_logic(client_dirty);
+
+    for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+        if (client_dirty[i] && sse_clients[i].pcb != NULL) {
+            tcp_output(sse_clients[i].pcb);
+        }
     }
 }
 

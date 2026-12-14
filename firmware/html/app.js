@@ -224,8 +224,8 @@ function initTelemetry() {
     evtSource = new EventSource(sseUrl);
 
     evtSource.onopen = function() {
-        fetch('/system?cmd=about').catch(() => {});
-        fetch('/system?cmd=state').catch(() => {});
+        // Firmware pushes sysinfo and hwstate automatically on SSE handshake
+        window.dispatchEvent(new CustomEvent('pico-sse-open'));
     };
     
     evtSource.onmessage = function(event) {
@@ -291,6 +291,8 @@ function initTelemetry() {
     };
 
     evtSource.addEventListener('sysinfo', (event) => {
+        dismissLoadingScreen();
+        feedWatchdog();
         const data = parseJsonSafe(event.data, 'Sysinfo');
         if (!data) return;
         LAST_SYSINFO = data;
@@ -364,6 +366,16 @@ function initTelemetry() {
 }
 
 initTelemetry();
+
+// Close SSE cleanly on tab close/reload so firmware immediately frees the slot and stops orphan captures
+function closeTelemetryOnUnload() {
+    if (evtSource) {
+        evtSource.close();
+        evtSource = null;
+    }
+}
+window.addEventListener('pagehide', closeTelemetryOnUnload);
+window.addEventListener('beforeunload', closeTelemetryOnUnload);
 
 // Menu and window manager
 
@@ -2827,6 +2839,11 @@ function initScope(containerDOM) {
         });
     });
 
+    const onSseReconnect = () => {
+        if (isRunning) sendScopeConfig(1);
+    };
+    window.addEventListener('pico-sse-open', onSseReconnect);
+
     return () => {
         if (configTimeout) clearTimeout(configTimeout);
         if (isRunning) {
@@ -2834,6 +2851,7 @@ function initScope(containerDOM) {
             fetch('/scope?run=0').catch(() => {});
         }
         if (evtSource) evtSource.removeEventListener("scope", onScopeEvent);
+        window.removeEventListener('pico-sse-open', onSseReconnect);
         window.removeEventListener('mouseup', onScopeMouseUp);
         scopeResizeObs.disconnect();
     };
