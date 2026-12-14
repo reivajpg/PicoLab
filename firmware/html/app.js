@@ -785,18 +785,18 @@ function applyPinHardwareState(cardElement, pinState) {
     }
 
     const driveSelect = cardElement.querySelector('.drive-select');
-    if (driveSelect && pinState.d && document.activeElement !== driveSelect) {
+    if (driveSelect && pinState.d && (!document.hasFocus() || document.activeElement !== driveSelect)) {
         const match = Array.from(driveSelect.options).find(opt => parseInt(opt.value, 10) === pinState.d);
         if (match) driveSelect.value = match.value;
     }
 
     const freqInput = cardElement.querySelector('.pwm-freq-input');
-    if (freqInput && pinState.f && document.activeElement !== freqInput) {
+    if (freqInput && pinState.f && (!document.hasFocus() || document.activeElement !== freqInput)) {
         freqInput.value = String(pinState.f);
     }
 
     const curveSelect = cardElement.querySelector('.pwm-curve-select');
-    if (curveSelect && document.activeElement !== curveSelect) {
+    if (curveSelect && (!document.hasFocus() || document.activeElement !== curveSelect)) {
         curveSelect.value = curve;
     }
 }
@@ -932,7 +932,10 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
     const driveSelect = cardElement.querySelector(".drive-select");
     const freqInput = cardElement.querySelector(".pwm-freq-input");
     const curveSelect = cardElement.querySelector(".pwm-curve-select");
-    if (driveSelect) driveSelect.addEventListener("change", (e) => sendConfigCommand(pinName, "drive", parseInt(e.target.value, 10)));
+    if (driveSelect) driveSelect.addEventListener("change", (e) => {
+        sendConfigCommand(pinName, "drive", parseInt(e.target.value, 10));
+        e.currentTarget.blur();
+    });
     if (freqInput) freqInput.addEventListener("change", (e) => sendConfigCommand(pinName, "pwm_freq", e.target.value));
     if (curveSelect) {
         curveSelect.addEventListener("change", (e) => {
@@ -947,6 +950,7 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
             } else {
                 sendConfigCommand(pinName, "pwm_curve", newCurve);
             }
+            e.currentTarget.blur();
         });
     }
 
@@ -4249,7 +4253,7 @@ function initServoTester(containerDOM) {
         slider.min = String(minUs);
         slider.max = String(maxUs);
         slider.value = String(pulseUs);
-        if (document.activeElement !== usInput) usInput.value = String(pulseUs);
+        if (!document.hasFocus() || document.activeElement !== usInput) usInput.value = String(pulseUs);
 
         enableBtn.classList.toggle('enabled', enabled);
         enableBtn.textContent = enabled ? 'Release' : 'Enable';
@@ -4300,7 +4304,7 @@ function initServoTester(containerDOM) {
             pulseUs = ps.pu;
             if (ps.f > 0) {
                 freqHz = ps.f;
-                if (document.activeElement !== freqSelect &&
+                if ((!document.hasFocus() || document.activeElement !== freqSelect) &&
                     Array.from(freqSelect.options).some(o => Number(o.value) === ps.f)) {
                     freqSelect.value = String(ps.f);
                 }
@@ -4411,6 +4415,7 @@ function initServoTester(containerDOM) {
         pulseUs = clampPulse(pulseUs);
         updateUi();
         sendServoOutput(true);
+        freqSelect.blur();
     });
 
     sweepBtn.addEventListener('click', () => {
