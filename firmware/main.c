@@ -207,15 +207,17 @@ static uint32_t i2c0_baud_hz = 100000;
 static bool i2c0_configured = false;
 static bool spi0_configured = false;
 
-// Per-pin state for accurate PWM persistence, microsecond servo pulses, and Hardware <-> UI sync
+// Per-pin state for accurate PWM persistence, sub-percent float duty, curves, microsecond servo pulses, and Hardware <-> UI sync
 // pin_mode: 0 = in, 1 = out, 2 = pwm
+// pin_pwm_curve: 0 = linear, 1 = cie1931, 2 = gamma22, 3 = log
 static uint8_t pin_mode[NUM_MANAGED_PINS];
 static uint8_t pin_out_level[NUM_MANAGED_PINS];
 static uint8_t pin_pull_up[NUM_MANAGED_PINS];
 static uint8_t pin_drive_ma[NUM_MANAGED_PINS];
 static uint32_t pin_pwm_freq_hz[NUM_MANAGED_PINS];
-static uint8_t pin_pwm_duty_pct[NUM_MANAGED_PINS];
+static float pin_pwm_duty_pct[NUM_MANAGED_PINS];
 static uint32_t pin_pwm_pulse_us[NUM_MANAGED_PINS];
+static uint8_t pin_pwm_curve[NUM_MANAGED_PINS];
 
 
 #if PICOLAB_HAS_ADJ_RAIL
@@ -1412,7 +1414,11 @@ static void pwm_apply_pin_config(int pin_index, uint8_t phys_pin) {
         if (lvl64 > top) lvl64 = top;
         level = (uint32_t)lvl64;
     } else {
-        level = ((uint32_t)pin_pwm_duty_pct[pin_index] * top + 50u) / 100u;
+        float duty = pin_pwm_duty_pct[pin_index];
+        if (duty < 0.0f) duty = 0.0f;
+        if (duty > 100.0f) duty = 100.0f;
+        level = (uint32_t)((duty * (float)top) / 100.0f + 0.5f);
+        if (level > top) level = top;
     }
 
     pwm_set_chan_level(slice_num, chan, (uint16_t)level);
@@ -1446,12 +1452,24 @@ static void config_pin_pull(int pin_index, uint8_t phys_pin, bool pull_up) {
     board_set_pin_pull(pin_index, pull_up);
 }
 
-// HTTP CGI: Apply advanced pin configurations (mode, PWM duty/freq/pulse_us, drive strength, pull)
+static uint8_t parse_pwm_curve_param(const char *val) {
+    if (!val) return 0;
+    if (strcmp(val, "cie1931") == 0 || strcmp(val, "cie") == 0 || strcmp(val, "1") == 0) return 1;
+    if (strcmp(val, "gamma22") == 0 || strcmp(val, "gamma") == 0 || strcmp(val, "2") == 0) return 2;
+    if (strcmp(val, "log") == 0 || strcmp(val, "3") == 0) return 3;
+    return 0;
+}
+
+// HTTP CGI: Apply advanced pin configurations (mode, float PWM duty/freq/pulse_us/curve, drive strength, pull)
 const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
     int target_pin = query_value_int(iNumParams, pcParam, pcValue, "pin", -1);
     char mode[10] = {0};
-    int pwm_duty = query_value_int(iNumParams, pcParam, pcValue, "pwm_duty", -1);
+    const char *pwm_duty_param = query_value(iNumParams, pcParam, pcValue, "pwm_duty");
+    if (!pwm_duty_param) pwm_duty_param = query_value(iNumParams, pcParam, pcValue, "duty");
+    float pwm_duty = pwm_duty_param ? strtof(pwm_duty_param, NULL) : -1.0f;
+    bool has_valid_duty = (pwm_duty_param != NULL && pwm_duty >= 0.0f && pwm_duty <= 100.0f);
     int pwm_pulse_us = query_value_int(iNumParams, pcParam, pcValue, "pwm_pulse_us", -1);
+    const char *pwm_curve_param = query_value(iNumParams, pcParam, pcValue, "pwm_curve");
     int drive = query_value_int(iNumParams, pcParam, pcValue, "drive", -1);
     int pwm_freq = query_value_int(iNumParams, pcParam, pcValue, "pwm_freq", -1);
 
@@ -1472,15 +1490,20 @@ const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], cha
             pin_pwm_freq_hz[target_pin] = (uint32_t)pwm_freq;
             changed = true;
         }
+        if (pwm_curve_param) {
+            pin_pwm_curve[target_pin] = parse_pwm_curve_param(pwm_curve_param);
+            changed = true;
+        }
         if (pwm_pulse_us >= 0) {
             pin_pwm_pulse_us[target_pin] = (uint32_t)pwm_pulse_us;
             uint32_t f = pin_pwm_freq_hz[target_pin] ? pin_pwm_freq_hz[target_pin] : 50u;
-            uint64_t pct = ((uint64_t)pwm_pulse_us * (uint64_t)f + 5000ULL) / 10000ULL;
-            if (pct > 100ULL) pct = 100ULL;
-            pin_pwm_duty_pct[target_pin] = (uint8_t)pct;
+            float pct = ((float)pwm_pulse_us * (float)f) / 10000.0f;
+            if (pct < 0.0f) pct = 0.0f;
+            if (pct > 100.0f) pct = 100.0f;
+            pin_pwm_duty_pct[target_pin] = pct;
             changed = true;
-        } else if (pwm_duty >= 0 && pwm_duty <= 100) {
-            pin_pwm_duty_pct[target_pin] = (uint8_t)pwm_duty;
+        } else if (has_valid_duty) {
+            pin_pwm_duty_pct[target_pin] = pwm_duty;
             pin_pwm_pulse_us[target_pin] = 0;
             changed = true;
         }
@@ -1498,7 +1521,7 @@ const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], cha
             pin_drive_ma[target_pin] = (uint8_t)drive;
             changed = true;
         }
-        if ((pwm_freq > 0 || pwm_pulse_us >= 0 || (pwm_duty >= 0 && pwm_duty <= 100)) && strlen(mode) == 0) {
+        if ((pwm_freq > 0 || pwm_pulse_us >= 0 || has_valid_duty) && strlen(mode) == 0) {
             if (gpio_get_function(phys_pin) == GPIO_FUNC_PWM) {
                 pwm_apply_pin_config(target_pin, phys_pin);
             }
@@ -2230,18 +2253,21 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
         cli_printf("D%d drive set to %d mA\r\n", pin_idx+1, drive);
     } else if (strcmp(argv[1], "pwm") == 0) {
         if (argc < 5) {
-            cli_puts_line("ERR: gpio pwm needs duty, freq, or pulse plus a value.");
+            cli_puts_line("ERR: gpio pwm needs duty, freq, pulse, or curve plus a value.");
             return;
         }
         if (strcmp(argv[3], "duty") == 0) {
-            int duty = atoi(argv[4]);
-            if (duty < 0) duty = 0;
-            if (duty > 100) duty = 100;
-            pin_pwm_duty_pct[pin_idx] = (uint8_t)duty;
+            char *end = NULL;
+            float duty = strtof(argv[4], &end);
+            if (!end || *end != '\0' || !(duty >= 0.0f && duty <= 100.0f)) {
+                cli_puts_line("ERR: PWM duty must be a number between 0 and 100.");
+                return;
+            }
+            pin_pwm_duty_pct[pin_idx] = duty;
             pin_pwm_pulse_us[pin_idx] = 0;
             config_pin_mode(pin_idx, phys_pin, "pwm");
             send_hwstate_pending = true;
-            cli_printf("D%d PWM duty = %d%%\r\n", pin_idx+1, duty);
+            cli_printf("D%d PWM duty = %.2f%%\r\n", pin_idx+1, (double)duty);
         } else if (strcmp(argv[3], "freq") == 0) {
             unsigned int freq = 0;
             if (!parse_uint_auto(argv[4], &freq) || freq == 0) {
@@ -2259,11 +2285,20 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
                 return;
             }
             pin_pwm_pulse_us[pin_idx] = (uint32_t)pulse;
+            uint32_t f = pin_pwm_freq_hz[pin_idx] ? pin_pwm_freq_hz[pin_idx] : 50u;
+            float pct = ((float)pulse * (float)f) / 10000.0f;
+            if (pct > 100.0f) pct = 100.0f;
+            pin_pwm_duty_pct[pin_idx] = pct;
             config_pin_mode(pin_idx, phys_pin, "pwm");
             send_hwstate_pending = true;
             cli_printf("D%d PWM pulse = %u us\r\n", pin_idx+1, pulse);
+        } else if (strcmp(argv[3], "curve") == 0) {
+            pin_pwm_curve[pin_idx] = parse_pwm_curve_param(argv[4]);
+            send_hwstate_pending = true;
+            static const char *curve_names[] = {"linear", "cie1931", "gamma22", "log"};
+            cli_printf("D%d PWM curve = %s\r\n", pin_idx+1, curve_names[pin_pwm_curve[pin_idx] & 3u]);
         } else {
-            cli_puts_line("ERR: gpio pwm needs duty, freq, or pulse.");
+            cli_puts_line("ERR: gpio pwm needs duty, freq, pulse, or curve.");
         }
     } else {
         cli_puts_line("ERR: unknown gpio command.");
@@ -2943,7 +2978,7 @@ static bool handle_sse_hwstate(bool *client_dirty) {
     }
     if (!any_pending) return false;
 
-    char buf[768];
+    char buf[896];
     int pos = snprintf(buf, sizeof(buf), "event: hwstate\ndata: {\"pins\":[");
     if (pos <= 0 || pos >= (int)sizeof(buf)) {
         for (int i = 0; i < MAX_SSE_CLIENTS; i++) sse_clients[i].send_hwstate = false;
@@ -2952,15 +2987,16 @@ static bool handle_sse_hwstate(bool *client_dirty) {
 
     for (int i = 0; i < NUM_MANAGED_PINS; i++) {
         int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                         "%s{\"m\":%u,\"o\":%u,\"p\":%u,\"d\":%u,\"f\":%lu,\"du\":%u,\"pu\":%lu}",
+                         "%s{\"m\":%u,\"o\":%u,\"p\":%u,\"d\":%u,\"f\":%lu,\"du\":%.2f,\"pu\":%lu,\"cv\":%u}",
                          (i > 0) ? "," : "",
                          (unsigned int)pin_mode[i],
                          (unsigned int)pin_out_level[i],
                          (unsigned int)pin_pull_up[i],
                          (unsigned int)pin_drive_ma[i],
                          (unsigned long)pin_pwm_freq_hz[i],
-                         (unsigned int)pin_pwm_duty_pct[i],
-                         (unsigned long)pin_pwm_pulse_us[i]);
+                         (double)pin_pwm_duty_pct[i],
+                         (unsigned long)pin_pwm_pulse_us[i],
+                         (unsigned int)pin_pwm_curve[i]);
         if (n <= 0 || pos + n >= (int)sizeof(buf)) {
             for (int k = 0; k < MAX_SSE_CLIENTS; k++) sse_clients[k].send_hwstate = false;
             return false;
@@ -3398,8 +3434,9 @@ static void board_runtime_init(void) {
         pin_pull_up[i] = 0;
         pin_drive_ma[i] = 4;
         pin_pwm_freq_hz[i] = 1000;
-        pin_pwm_duty_pct[i] = 0;
+        pin_pwm_duty_pct[i] = 0.0f;
         pin_pwm_pulse_us[i] = 0;
+        pin_pwm_curve[i] = 0;
         gpio_init(pin);
         board_set_pin_direction(i, false);
         board_set_pin_pull(i, false);

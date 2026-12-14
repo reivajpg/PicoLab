@@ -59,7 +59,7 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
     spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
-    servo: { width: '480px', height: '500px', minwidth: 440, minheight: 460, class: ['no-full'] }
+    servo: { width: '480px', height: '545px', minwidth: 440, minheight: 515, class: ['no-full'] }
 });
 
 const UI_SETTINGS_STORAGE_KEY = 'picolab-ui-settings';
@@ -658,12 +658,103 @@ function initUartTerminal(containerDOM) {
     };
 }
 
+const PWM_CURVE_IDS = Object.freeze(['linear', 'cie1931', 'gamma22', 'log']);
+const PWM_CURVE_LABELS = Object.freeze({
+    linear: 'Linear',
+    cie1931: 'CIE 1931',
+    gamma22: 'Gamma 2.2',
+    log: 'Log'
+});
+
+// Maps perceived slider percentage [0..100] -> actual electrical PWM duty [0..100]
+function applyPwmCurve(sliderPct, curve) {
+    const x = Math.max(0, Math.min(100, Number(sliderPct) || 0));
+    if (x <= 0) return 0;
+    if (x >= 100) return 100;
+    switch (curve) {
+        case 'cie1931':
+            // CIELAB 1976 lightness inverse: 50% slider -> 18.42% duty, 1% -> 0.11%
+            return x <= 8 ? (x / 903.3) * 100 : Math.pow((x + 16) / 116, 3) * 100;
+        case 'gamma22':
+            return Math.pow(x / 100, 2.2) * 100;
+        case 'log':
+            return ((Math.pow(2, x / 10) - 1) / 1023) * 100;
+        default:
+            return x;
+    }
+}
+
+// Inverse mapping: actual electrical PWM duty [0..100] -> slider percentage [0..100]
+function invertPwmCurve(dutyPct, curve) {
+    const y = Math.max(0, Math.min(100, Number(dutyPct) || 0));
+    if (y <= 0) return 0;
+    if (y >= 100) return 100;
+    const yn = y / 100;
+    switch (curve) {
+        case 'cie1931':
+            return yn <= (8 / 903.3) ? (yn * 903.3) : (116 * Math.cbrt(yn) - 16);
+        case 'gamma22':
+            return Math.pow(yn, 1 / 2.2) * 100;
+        case 'log':
+            return Math.log2(yn * 1023 + 1) * 10;
+        default:
+            return y;
+    }
+}
+
+function formatPwmDuty(duty) {
+    const d = Math.max(0, Math.min(100, Number(duty) || 0));
+    if (d <= 0) return '0%';
+    if (d >= 100) return '100%';
+    if (d < 1) return `${d.toFixed(2)}%`;
+    if (d < 10) return `${d.toFixed(1)}%`;
+    return `${Number(d.toFixed(1))}%`;
+}
+
+function updateCardPwmVisuals(cardElement, sliderVal, dutyPct, curve, pulseUs) {
+    const pwmValueText = cardElement.querySelector('.pwm-text');
+    const curveMeta = cardElement.querySelector('.pwm-curve-meta');
+    const dot = cardElement.querySelector('.status-dot');
+
+    if (pulseUs && pulseUs > 0) {
+        if (pwmValueText) pwmValueText.textContent = `${pulseUs} µs`;
+        if (curveMeta) {
+            curveMeta.textContent = '';
+            curveMeta.classList.add('hidden');
+        }
+    } else {
+        if (pwmValueText) pwmValueText.textContent = `${Math.round(sliderVal)}%`;
+        if (curveMeta) {
+            if (curve && curve !== 'linear') {
+                curveMeta.textContent = `${PWM_CURVE_LABELS[curve] || curve} · ${formatPwmDuty(dutyPct)}`;
+                curveMeta.classList.remove('hidden');
+            } else {
+                curveMeta.textContent = '';
+                curveMeta.classList.add('hidden');
+            }
+        }
+    }
+
+    if (dot) {
+        const intensity = (pulseUs && pulseUs > 0)
+            ? Math.min(1, Math.max(0.25, dutyPct / 100))
+            : Math.max(0, Math.min(1, sliderVal / 100));
+        const r = Math.round(68 * (1 - intensity));
+        const g = Math.round(68 * (1 - intensity) + 255 * intensity);
+        const b = Math.round(68 * (1 - intensity));
+        dot.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+        dot.style.boxShadow = intensity > 0 ? `0 0 ${8 * intensity}px rgba(0, 255, 0, ${intensity})` : 'none';
+    }
+}
+
 // Sync a GPIO pin card's visual controls to match real hardware state without sending commands
 function applyPinHardwareState(cardElement, pinState) {
     if (!cardElement || !pinState) return;
 
     const modeMap = ['in', 'out', 'pwm'];
     const targetMode = modeMap[pinState.m] || 'in';
+    const curve = PWM_CURVE_IDS[pinState.cv || 0] || 'linear';
+    cardElement.dataset.pwmCurve = curve;
 
     cardElement.querySelectorAll('.mode-btn').forEach(btn => {
         btn.classList.toggle('active', btn.getAttribute('data-mode') === targetMode);
@@ -684,37 +775,29 @@ function applyPinHardwareState(cardElement, pinState) {
         });
     } else if (targetMode === 'pwm') {
         const pwmSlider = cardElement.querySelector('.pwm-slider');
-        const pwmValueText = cardElement.querySelector('.pwm-text');
         const duty = Math.max(0, Math.min(100, Number(pinState.du) || 0));
-        if (pwmSlider && document.activeElement !== pwmSlider) {
-            pwmSlider.value = String(duty);
-        }
-        if (pwmValueText) {
-            pwmValueText.textContent = (pinState.pu && pinState.pu > 0) ? `${pinState.pu} µs` : `${duty}%`;
-        }
-        const dot = cardElement.querySelector('.status-dot');
-        if (dot) {
-            const intensity = (pinState.pu && pinState.pu > 0) ? Math.min(1, Math.max(0.25, duty / 100)) : (duty / 100);
-            const r = Math.round(68 * (1 - intensity));
-            const g = Math.round(68 * (1 - intensity) + 255 * intensity);
-            const b = Math.round(68 * (1 - intensity));
-            dot.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
-            dot.style.boxShadow = intensity > 0 ? `0 0 ${8 * intensity}px rgba(0, 255, 0, ${intensity})` : 'none';
+        const pulseUs = Number(pinState.pu) || 0;
+        const sliderVal = pulseUs > 0 ? Math.round(duty) : Math.round(invertPwmCurve(duty, curve));
+        if (pwmSlider && !cardElement._pwmDragging) {
+            pwmSlider.value = String(sliderVal);
+            updateCardPwmVisuals(cardElement, sliderVal, duty, curve, pulseUs);
         }
     }
 
-    const driveSelect = cardElement.querySelector('.settings-menu select');
+    const driveSelect = cardElement.querySelector('.drive-select');
     if (driveSelect && pinState.d && document.activeElement !== driveSelect) {
-        const val = `${pinState.d} mA`;
-        if (Array.from(driveSelect.options).some(opt => opt.value === val || parseInt(opt.value, 10) === pinState.d)) {
-            const match = Array.from(driveSelect.options).find(opt => parseInt(opt.value, 10) === pinState.d);
-            if (match) driveSelect.value = match.value;
-        }
+        const match = Array.from(driveSelect.options).find(opt => parseInt(opt.value, 10) === pinState.d);
+        if (match) driveSelect.value = match.value;
     }
 
-    const freqInput = cardElement.querySelector(".settings-menu input[type='number']");
+    const freqInput = cardElement.querySelector('.pwm-freq-input');
     if (freqInput && pinState.f && document.activeElement !== freqInput) {
         freqInput.value = String(pinState.f);
+    }
+
+    const curveSelect = cardElement.querySelector('.pwm-curve-select');
+    if (curveSelect && document.activeElement !== curveSelect) {
+        curveSelect.value = curve;
     }
 }
 
@@ -824,16 +907,11 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
                 if (hizBtn) hizBtn.click();
             } else if (targetMode === "pwm") {
                 const pwmSlider = cardElement.querySelector(".pwm-slider");
-                const pwmValueText = cardElement.querySelector(".pwm-text");
-                if (pwmSlider && pwmValueText) {
+                if (pwmSlider) {
                     pwmSlider.value = 0;
-                    pwmValueText.textContent = "0%";
+                    const curve = cardElement.dataset.pwmCurve || 'linear';
+                    updateCardPwmVisuals(cardElement, 0, 0, curve, 0);
                     sendConfigCommand(pinName, "pwm_duty", 0);
-                }                
-                const dot = cardElement.querySelector('.status-dot');
-                if (dot) {
-                    dot.style.backgroundColor = '#444444';
-                    dot.style.boxShadow = 'none';
                 }
             }
         });
@@ -841,6 +919,7 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
 
     // Hydrate UI from real hardware state without sending overwrite commands on open
     const pinIdx = parseInt(pinName.replace('D', ''), 10) - 1;
+    cardElement.dataset.pwmCurve = 'linear';
     if (LAST_HWSTATE && Array.isArray(LAST_HWSTATE.pins) && LAST_HWSTATE.pins[pinIdx]) {
         applyPinHardwareState(cardElement, LAST_HWSTATE.pins[pinIdx]);
     } else {
@@ -849,11 +928,27 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
         });
     }
 
-    // Drive and PWM settings
-    const driveSelect = cardElement.querySelector(".settings-menu select");
-    const freqInput = cardElement.querySelector(".settings-menu input[type='number']");
-    if (driveSelect) driveSelect.addEventListener("change", (e) => sendConfigCommand(pinName, "drive", parseInt(e.target.value)));
+    // Drive, PWM frequency, and PWM output curve settings
+    const driveSelect = cardElement.querySelector(".drive-select");
+    const freqInput = cardElement.querySelector(".pwm-freq-input");
+    const curveSelect = cardElement.querySelector(".pwm-curve-select");
+    if (driveSelect) driveSelect.addEventListener("change", (e) => sendConfigCommand(pinName, "drive", parseInt(e.target.value, 10)));
     if (freqInput) freqInput.addEventListener("change", (e) => sendConfigCommand(pinName, "pwm_freq", e.target.value));
+    if (curveSelect) {
+        curveSelect.addEventListener("change", (e) => {
+            const newCurve = e.target.value || 'linear';
+            cardElement.dataset.pwmCurve = newCurve;
+            const currentMode = cardElement.querySelector(".mode-btn.active")?.getAttribute("data-mode");
+            const sliderVal = Number(cardElement.querySelector(".pwm-slider")?.value) || 0;
+            const duty = applyPwmCurve(sliderVal, newCurve);
+            if (currentMode === "pwm") {
+                updateCardPwmVisuals(cardElement, sliderVal, duty, newCurve, 0);
+                sendGet(`/config?pin=${pinIdx}&pwm_curve=${encodeURIComponent(newCurve)}&pwm_duty=${duty.toFixed(2)}`);
+            } else {
+                sendConfigCommand(pinName, "pwm_curve", newCurve);
+            }
+        });
+    }
 
     // Sub-buttons (HIGH/LOW/PULL)
     cardElement.querySelectorAll(".sub-btn").forEach(button => {
@@ -875,47 +970,49 @@ function buildPinCard(pinName, cardTemplate, containerDOM) {
         });
     });
 
-    // PWM slider
+    // PWM slider (supports float duty with perceptual LED dimming curves)
     const pwmSlider = cardElement.querySelector(".pwm-slider");
-    const pwmValueText = cardElement.querySelector(".pwm-text");
     let pwmThrottleTimer = null;
-    let pendingPwmValue = null;
+    let pendingPwmDuty = null;
+
+    pwmSlider.addEventListener("pointerdown", () => { cardElement._pwmDragging = true; });
+    pwmSlider.addEventListener("pointerup", () => { cardElement._pwmDragging = false; });
+    pwmSlider.addEventListener("pointercancel", () => { cardElement._pwmDragging = false; });
 
     pwmSlider.addEventListener("input", (e) => {
-        const val = e.currentTarget.value;
-        pwmValueText.textContent = `${val}%`;
-        pendingPwmValue = val;
-
-        const intensity = val / 100;
-        const dot = cardElement.querySelector('.status-dot');
-        const r = Math.round(68 * (1 - intensity));                  
-        const g = Math.round(68 * (1 - intensity) + 255 * intensity);
-        const b = Math.round(68 * (1 - intensity));                  
-        
-        dot.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
-        dot.style.boxShadow = intensity > 0 ? `0 0 ${8 * intensity}px rgba(0, 255, 0, ${intensity})` : 'none';
+        const sliderVal = Number(e.currentTarget.value) || 0;
+        const curve = cardElement.dataset.pwmCurve || 'linear';
+        const duty = applyPwmCurve(sliderVal, curve);
+        const dutyStr = duty.toFixed(2);
+        updateCardPwmVisuals(cardElement, sliderVal, duty, curve, 0);
+        pendingPwmDuty = dutyStr;
         
         // Rate-limit PWM command burst to prevent flooding the server
         if (!pwmThrottleTimer) {
-            sendConfigCommand(pinName, "pwm_duty", val);
-            pendingPwmValue = null;
+            sendConfigCommand(pinName, "pwm_duty", dutyStr);
+            pendingPwmDuty = null;
             pwmThrottleTimer = setTimeout(() => {
                 pwmThrottleTimer = null;
-                if (pendingPwmValue !== null) {
-                    sendConfigCommand(pinName, "pwm_duty", pendingPwmValue);
-                    pendingPwmValue = null;
+                if (pendingPwmDuty !== null) {
+                    sendConfigCommand(pinName, "pwm_duty", pendingPwmDuty);
+                    pendingPwmDuty = null;
                 }
             }, 100); 
         }
     });
 
     pwmSlider.addEventListener("change", (e) => {
+        cardElement._pwmDragging = false;
         if (pwmThrottleTimer) {
             clearTimeout(pwmThrottleTimer);
             pwmThrottleTimer = null;
         }
-        sendConfigCommand(pinName, "pwm_duty", e.currentTarget.value);
-        pendingPwmValue = null;
+        const sliderVal = Number(e.currentTarget.value) || 0;
+        const curve = cardElement.dataset.pwmCurve || 'linear';
+        const duty = applyPwmCurve(sliderVal, curve);
+        updateCardPwmVisuals(cardElement, sliderVal, duty, curve, 0);
+        sendConfigCommand(pinName, "pwm_duty", duty.toFixed(2));
+        pendingPwmDuty = null;
     });
 
     bindDragAndDrop(cardElement, containerDOM);
@@ -4192,16 +4289,24 @@ function initServoTester(containerDOM) {
         }, 45);
     }
 
-    function hydratePinFromHw(pinIdx) {
-        if (!LAST_HWSTATE || !Array.isArray(LAST_HWSTATE.pins)) return;
-        const ps = LAST_HWSTATE.pins[pinIdx];
-        if (ps && ps.m === 2 && ps.pu >= 200 && ps.pu <= 4000) {
+    let isDraggingSlider = false;
+
+    function hydratePinFromHw(pinIdx, syncOff = false, hwState = LAST_HWSTATE) {
+        if (!hwState || !Array.isArray(hwState.pins)) return;
+        const ps = hwState.pins[pinIdx];
+        if (!ps) return;
+        if (ps.m === 2 && ps.pu >= 200 && ps.pu <= 4000) {
             enabled = true;
             pulseUs = ps.pu;
-            if (ps.f && Array.from(freqSelect.options).some(o => Number(o.value) === ps.f)) {
+            if (ps.f > 0) {
                 freqHz = ps.f;
-                freqSelect.value = String(ps.f);
+                if (document.activeElement !== freqSelect &&
+                    Array.from(freqSelect.options).some(o => Number(o.value) === ps.f)) {
+                    freqSelect.value = String(ps.f);
+                }
             }
+        } else if (syncOff) {
+            enabled = false;
         }
     }
 
@@ -4216,7 +4321,7 @@ function initServoTester(containerDOM) {
             }
             selectedPin = newPin;
             pinBtns.forEach(b => b.classList.toggle('active', b === btn));
-            hydratePinFromHw(selectedPin);
+            hydratePinFromHw(selectedPin, true);
             updateUi();
         });
     });
@@ -4233,6 +4338,10 @@ function initServoTester(containerDOM) {
         updateUi();
     });
 
+    slider.addEventListener('pointerdown', () => { isDraggingSlider = true; });
+    slider.addEventListener('pointerup', () => { isDraggingSlider = false; });
+    slider.addEventListener('pointercancel', () => { isDraggingSlider = false; });
+
     slider.addEventListener('input', () => {
         stopSweep();
         pulseUs = clampPulse(parseInt(slider.value, 10) || 1500);
@@ -4241,6 +4350,7 @@ function initServoTester(containerDOM) {
     });
 
     slider.addEventListener('change', () => {
+        isDraggingSlider = false;
         pulseUs = clampPulse(parseInt(slider.value, 10) || 1500);
         updateUi();
         sendServoOutput(true);
@@ -4308,11 +4418,21 @@ function initServoTester(containerDOM) {
         else startSweep();
     });
 
-    hydratePinFromHw(selectedPin);
+    // Live-sync across multiple tabs / GPIO Control / CLI via hwstate
+    const onServoHwState = (e) => {
+        if (!document.body.contains(containerDOM)) return;
+        if (sweepTimer || isDraggingSlider || sendThrottleTimer) return;
+        hydratePinFromHw(selectedPin, true, e.detail);
+        updateUi();
+    };
+    window.addEventListener('pico-hwstate', onServoHwState);
+
+    hydratePinFromHw(selectedPin, true);
     updateUi();
 
     return () => {
         stopSweep();
+        window.removeEventListener('pico-hwstate', onServoHwState);
         if (sendThrottleTimer) {
             clearTimeout(sendThrottleTimer);
             sendThrottleTimer = null;
