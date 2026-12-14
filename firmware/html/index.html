@@ -218,6 +218,28 @@
                     <button class="pin-select-btn" data-pin="D8">D8</button>
                 </div>
 
+                <div class="measure-bar logic-measure-bar">
+                    <div class="measure-ch-select">
+                        <span class="measure-dot"></span>
+                        <select class="compact-select logic-measure-ch" title="Measured digital channel">
+                            <option value="trig">Trig</option>
+                            <option value="0">D1</option>
+                            <option value="1">D2</option>
+                            <option value="2">D3</option>
+                            <option value="3">D4</option>
+                            <option value="4">D5</option>
+                            <option value="5">D6</option>
+                            <option value="6">D7</option>
+                            <option value="7">D8</option>
+                        </select>
+                    </div>
+                    <div class="measure-item"><span class="m-lbl">Freq</span><span class="m-val lm-freq">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Period</span><span class="m-val lm-period">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Duty</span><span class="m-val lm-duty">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Edges</span><span class="m-val lm-edges">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Samples</span><span class="m-val lm-samples">--</span></div>
+                </div>
+
                 <div class="graph-container-bare logic-canvas-wrapper">
                     <canvas id="logic-canvas"></canvas>
                 </div>
@@ -270,12 +292,17 @@
                         </div>
                     </div>
                     
+                    <button class="action-btn outline logic-export-vcd" title="Export VCD (PulseView / GTKWave)">
+                        <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M5 20h14v-2H5m14-9h-4V3H9v6H5l7 7z"/></svg> VCD
+                    </button>
+
                     <div style="flex-grow: 1;"></div>
                     <div class="divider"></div>
 
                     <span class="ctrl-label">Trigger</span>
-                    <select class="compact-select trig-src" style="width: 60px;">
-                        <option value="0">D1</option>
+                    <select class="compact-select trig-src" style="width: 68px;">
+                        <option value="-1">Now</option>
+                        <option value="0" selected>D1</option>
                         <option value="1">D2</option>
                         <option value="2">D3</option>
                         <option value="3">D4</option>
@@ -447,6 +474,33 @@
                     </div>
                 </div>
 
+                <div class="measure-bar scope-measure-bar">
+                    <div class="measure-ch-select">
+                        <span class="measure-dot"></span>
+                        <select class="compact-select scope-measure-ch" title="Measured analog channel">
+                            <option value="trig">Trig</option>
+                            <option value="0">A1</option>
+                            <option value="1">A2</option>
+                            <option value="2">A3</option>
+                            <option value="3">A4</option>
+                        </select>
+                    </div>
+                    <div class="measure-item"><span class="m-lbl">Freq</span><span class="m-val m-freq">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Period</span><span class="m-val m-period">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Duty</span><span class="m-val m-duty">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Vpp</span><span class="m-val m-vpp">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Min</span><span class="m-val m-vmin">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Max</span><span class="m-val m-vmax">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">Avg</span><span class="m-val m-vavg">--</span></div>
+                    <div class="measure-item"><span class="m-lbl">RMS</span><span class="m-val m-vrms">--</span></div>
+                    <div class="measure-cursors-readout hidden">
+                        <span class="m-cur-sep">|</span>
+                        <div class="measure-item"><span class="m-lbl">Δt</span><span class="m-val m-dt">--</span></div>
+                        <div class="measure-item"><span class="m-lbl">1/Δt</span><span class="m-val m-invdt">--</span></div>
+                        <div class="measure-item"><span class="m-lbl">ΔV</span><span class="m-val m-dv">--</span></div>
+                    </div>
+                </div>
+
                 <div class="graph-container-bare scope-canvas-wrapper">
                     <canvas class="scope-canvas"></canvas>
                 </div>
@@ -464,6 +518,11 @@
                         <button class="sub-btn" data-mode="normal">Normal</button>
                         <button class="sub-btn" data-mode="single">Single</button>
                     </div>
+
+                    <button class="action-btn outline scope-cursors-btn" title="Toggle time/voltage cursors">Cursors</button>
+                    <button class="action-btn outline scope-export-csv" title="Export current frame as CSV">
+                        <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M5 20h14v-2H5m14-9h-4V3H9v6H5l7 7z"/></svg> CSV
+                    </button>
 
                     <div style="flex-grow: 1;"></div>
                     <div class="divider"></div>
