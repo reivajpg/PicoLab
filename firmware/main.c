@@ -40,6 +40,7 @@
 #include "dhserver.h"
 #include "dnserver.h"
 #include "httpd.h"
+#include "lwip/apps/fs.h"
 #include "lwip/apps/httpd.h"
 #include "lwip/ethip6.h"
 #include "lwip/init.h"
@@ -49,6 +50,7 @@
 #include "lwip/timeouts.h"
 
 #include "board_config.h"
+#include "flash_prog.h"
 
 #if PICOLAB_HAS_NEOPIXEL
 #include "pico/status_led.h"
@@ -2064,6 +2066,7 @@ static void cli_print_help(void) {
     cli_puts_line("  spi setup [baud]");
     cli_puts_line("  spi write <hex> [cs=5]");
     cli_puts_line("  spi read [rlen] [send=00] [cs=5]");
+    cli_puts_line("  flash id | status | setup [baud] | read <addr> [len] | erase <sector|block64|chip> [addr] | unlock");
     cli_puts_line("  sys info | reboot | bootsel");
 }
 
@@ -2535,6 +2538,7 @@ static void cli_execute_line(char *line) {
     else if (strcmp(argv[0], "sys") == 0 || strcmp(argv[0], "system") == 0) cli_cmd_sys(argc, argv);
     else if (strcmp(argv[0], "i2c") == 0) cli_cmd_i2c(argc, argv);
     else if (strcmp(argv[0], "spi") == 0) cli_cmd_spi(argc, argv);
+    else if (strcmp(argv[0], "flash") == 0) flash_prog_cli_cmd(argc, argv, cli_puts_raw);
     else cli_puts_line("ERR: unknown command. Type 'help'.");
 }
 
@@ -2629,8 +2633,29 @@ static const tCGI cgi_handlers[] = {
     {"/scope", cgi_scope_handler},
     {"/logic", cgi_logic_handler},
     {"/i2c", cgi_i2c_handler},
-    {"/spi", cgi_spi_handler}
+    {"/spi", cgi_spi_handler},
+    {"/flash", flash_prog_cgi_handler}
 };
+
+// Dynamic lwIP httpd custom file hook for /flash_res JSON & binary responses
+int fs_open_custom(struct fs_file *file, const char *name) {
+    if (strcmp(name, "/flash_res") == 0) {
+        size_t len = 0;
+        const char *buf = flash_prog_get_http_response(&len);
+        if (!buf || len == 0) return 0;
+        memset(file, 0, sizeof(*file));
+        file->data = buf;
+        file->len = (int)len;
+        file->index = (int)len;
+        file->flags = FS_FILE_FLAGS_HEADER_INCLUDED;
+        return 1;
+    }
+    return 0;
+}
+
+void fs_close_custom(struct fs_file *file) {
+    (void)file;
+}
 
 // Server-Sent Events (SSE) multi-client streaming engine for pushing real-time scope/telemetry data
 
@@ -3340,14 +3365,16 @@ void uart_tx_task(void) {
     hw_uart_tx_task();
 }
 
-// Intercepts and configures HTTP POST request aimed at the UART interface
+// Intercepts and configures HTTP POST request aimed at UART TX or Flash Programmer
 err_t httpd_post_begin(void *connection, const char *uri, const char *http_request,
                        u16_t http_request_len, int content_len, char *response_uri,
                        u16_t response_uri_len, u8_t *post_auto_wnd) {
-    (void) http_request;
-    (void) http_request_len;
-    (void) content_len;
     (void) post_auto_wnd;
+    err_t flash_err = ERR_VAL;
+    if (flash_prog_post_begin(connection, uri, http_request, http_request_len,
+                              content_len, response_uri, response_uri_len, &flash_err)) {
+        return flash_err;
+    }
     if (strcmp(uri, "/uart_tx") == 0) {
         current_post_connection = connection;
         snprintf(response_uri, response_uri_len, "/ok.json"); 
@@ -3356,8 +3383,12 @@ err_t httpd_post_begin(void *connection, const char *uri, const char *http_reque
     return ERR_VAL; 
 }
 
-// Copies chunks of the HTTP POST body directly into the UART transmit ring buffer
+// Copies chunks of the HTTP POST body into Flash Programmer or UART transmit ring buffer
 err_t httpd_post_receive_data(void *connection, struct pbuf *p) {
+    err_t flash_err = ERR_OK;
+    if (flash_prog_post_receive_data(connection, p, &flash_err)) {
+        return flash_err;
+    }
     if (connection == current_post_connection && p != NULL) {
         for (struct pbuf *q = p; q != NULL; q = q->next) {
             const uint8_t *data = (const uint8_t *)q->payload;
@@ -3380,6 +3411,9 @@ err_t httpd_post_receive_data(void *connection, struct pbuf *p) {
 
 // Cleanup after HTTP POST finishes
 void httpd_post_finished(void *connection, char *response_uri, u16_t response_uri_len) {
+    if (flash_prog_post_finished(connection, response_uri, response_uri_len)) {
+        return;
+    }
     if (connection == current_post_connection) {
         current_post_connection = NULL;
     }
@@ -3504,6 +3538,7 @@ int main(void) {
 
     critical_section_init(&scope_cfg_cs);
     board_runtime_init();
+    flash_prog_init(board_set_pin_direction);
     
     // TinyUSB setup for virtual USB Ethernet functionality
     tusb_rhport_init_t dev_init = { .role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_AUTO };

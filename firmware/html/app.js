@@ -36,7 +36,8 @@ const APP_TITLES = Object.freeze({
     about: 'About',
     i2c: 'I2C Master',
     spi: 'SPI Master',
-    servo: 'Servo Tester'
+    servo: 'Servo Tester',
+    flash: 'Flash Programmer'
 });
 
 // Default dimensions and constraints for UI windows
@@ -59,7 +60,8 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
     spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
-    servo: { width: '480px', height: '545px', minwidth: 440, minheight: 515, class: ['no-full'] }
+    servo: { width: '480px', height: '545px', minwidth: 440, minheight: 515, class: ['no-full'] },
+    flash: { width: '860px', height: '620px', minwidth: 780, minheight: 540, class: ['no-full'] }
 });
 
 const UI_SETTINGS_STORAGE_KEY = 'picolab-ui-settings';
@@ -412,7 +414,8 @@ const APP_INITIALIZERS = Object.freeze({
     power: initPowerSupply,
     i2c: initI2CMaster,
     spi: initSPIMaster,
-    servo: initServoTester
+    servo: initServoTester,
+    flash: window.initFlashProgrammer
 });
 
 const launchers = document.querySelectorAll('.launcher');

@@ -40,11 +40,12 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check firmware/html/app.js
+          node --check firmware/html/flash.js
           node --check firmware/html/winbox.js
 
       - name: Verify embedded web assets and fsdata generator
         run: |
-          for asset in index.html style.css app.js ok.json winbox.js winbox.min.css wallpaper.svg pinout_pico2.webp pinout_picolab.webp; do
+          for asset in index.html style.css app.js flash.js ok.json winbox.js winbox.min.css wallpaper.svg pinout_pico2.webp pinout_picolab.webp; do
             if [ ! -s "firmware/html/${asset}" ]; then
               echo "::error::Missing or empty web asset: firmware/html/${asset}"
               exit 1
@@ -55,6 +56,7 @@ jobs:
             firmware/html/index.html \
             firmware/html/style.css \
             firmware/html/app.js \
+            firmware/html/flash.js \
             firmware/html/ok.json \
             firmware/html/winbox.js \
             firmware/html/winbox.min.css \

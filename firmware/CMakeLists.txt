@@ -59,6 +59,7 @@ set_property(SOURCE
 add_executable(
     pico_lab
     main.c
+    flash_prog.c
     usb_descriptors.c
     dhserver.c
     dnserver.c
@@ -92,6 +93,7 @@ set(PICOLAB_WEB_ASSETS
     ${CMAKE_CURRENT_LIST_DIR}/html/index.html
     ${CMAKE_CURRENT_LIST_DIR}/html/style.css
     ${CMAKE_CURRENT_LIST_DIR}/html/app.js
+    ${CMAKE_CURRENT_LIST_DIR}/html/flash.js
     ${CMAKE_CURRENT_LIST_DIR}/html/ok.json
     ${CMAKE_CURRENT_LIST_DIR}/html/winbox.js
     ${CMAKE_CURRENT_LIST_DIR}/html/winbox.min.css

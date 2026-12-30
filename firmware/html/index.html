@@ -105,6 +105,10 @@
                 <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17a8 8 0 0 1 16 0"/><line x1="12" y1="17" x2="17" y2="11"/><circle cx="12" cy="17" r="2" fill="currentColor"/><line x1="3" y1="20" x2="21" y2="20"/></svg></div>
                 <span>Servo Tester</span>
             </div>
+            <div class="app-icon launcher" data-app="flash">
+                <div class="icon-box"><svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M3 8h3M3 12h3M3 16h3M18 8h3M18 12h3M18 16h3"/><polygon points="13 7 9.5 12.5 12.5 12.5 11 17 14.5 11.5 11.5 11.5 13 7" fill="currentColor" stroke="none"/></svg></div>
+                <span>Flash Prog</span>
+            </div>
         </div>
         
         <div class="start-system-options">
@@ -877,6 +881,213 @@
                 </div>
             </div>
         </div>
+
+        <div id="template-flash" class="app-content">
+            <div class="flash-layout">
+                <div class="flash-top-bar">
+                    <button class="action-btn outline flash-btn-probe">Probe Chip</button>
+                    <select class="compact-select flash-baud" title="SPI Clock Frequency">
+                        <option value="100000">100 kHz</option>
+                        <option value="500000">500 kHz</option>
+                        <option value="1000000">1 MHz</option>
+                        <option value="2000000">2 MHz</option>
+                        <option value="4000000" selected>4 MHz</option>
+                        <option value="8000000">8 MHz</option>
+                        <option value="12000000">12 MHz</option>
+                        <option value="16000000">16 MHz</option>
+                        <option value="24000000">24 MHz</option>
+                    </select>
+                    <select class="compact-select flash-spi-mode" title="SPI Mode">
+                        <option value="0" selected>Mode 0</option>
+                        <option value="3">Mode 3</option>
+                    </select>
+                    <select class="compact-select flash-cs-pin" title="Chip Select Pin">
+                        <option value="-1" selected>SPI CS</option>
+                        <option value="0">D1</option>
+                        <option value="1">D2</option>
+                        <option value="2">D3</option>
+                        <option value="3">D4</option>
+                        <option value="4">D5</option>
+                        <option value="5">D6</option>
+                        <option value="6">D7</option>
+                        <option value="7">D8</option>
+                    </select>
+                    <button class="action-btn outline flash-btn-sim" title="Emulate W25Q128JV without hardware">Sim Mode</button>
+                    <div class="flash-chip-badge">No Chip Detected</div>
+                </div>
+
+                <div class="flash-sub-bar">
+                    <div class="flash-tabs">
+                        <button class="flash-tab-btn active" data-tab="overview">Overview &amp; Ops</button>
+                        <button class="flash-tab-btn" data-tab="hex">Hex Viewer</button>
+                        <button class="flash-tab-btn" data-tab="sfdp">Chip Info &amp; SFDP</button>
+                        <button class="flash-tab-btn" data-tab="sr">Status Regs &amp; Debug</button>
+                    </div>
+                    <span class="flash-pin-hint">SPI0 · Ready</span>
+                </div>
+
+                <div class="flash-tab-body">
+                    <!-- TAB 1: Overview & Operations -->
+                    <div class="flash-tab-panel active" data-tab="overview">
+                        <div class="fp-overview-grid">
+                            <div class="fp-card">
+                                <div class="fp-card-title">Detected SPI NOR Flash</div>
+                                <table class="fp-info-table">
+                                    <tr><td>Manufacturer</td><td class="fp-mfr">--</td></tr>
+                                    <tr><td>Model</td><td class="fp-model">--</td></tr>
+                                    <tr><td>JEDEC ID</td><td class="fp-jedec">--</td></tr>
+                                    <tr><td>Capacity</td><td class="fp-capacity">--</td></tr>
+                                    <tr><td>Geometry</td><td class="fp-geometry">--</td></tr>
+                                    <tr><td>Unique ID</td><td class="fp-uid">--</td></tr>
+                                    <tr><td>SFDP / Lock</td><td><span class="fp-pill fp-sfdp-badge">N/A</span> <span class="fp-pill fp-prot-badge">Unknown</span></td></tr>
+                                </table>
+                                <div class="fp-override-row">
+                                    <span class="ctrl-label">Override</span>
+                                    <select class="compact-select fp-override-size" title="Manual Chip Size Override">
+                                        <option value="0" selected>Auto Size</option>
+                                        <option value="131072">128 KiB (1M)</option>
+                                        <option value="262144">256 KiB (2M)</option>
+                                        <option value="524288">512 KiB (4M)</option>
+                                        <option value="1048576">1 MiB (8M)</option>
+                                        <option value="2097152">2 MiB (16M)</option>
+                                        <option value="4194304">4 MiB (32M)</option>
+                                        <option value="8388608">8 MiB (64M)</option>
+                                        <option value="16777216">16 MiB (128M)</option>
+                                        <option value="33554432">32 MiB (256M)</option>
+                                        <option value="67108864">64 MiB (512M)</option>
+                                    </select>
+                                    <select class="compact-select fp-override-page" title="Page Program Size">
+                                        <option value="0" selected>Auto Page</option>
+                                        <option value="256">256 B</option>
+                                        <option value="512">512 B</option>
+                                    </select>
+                                    <label class="fp-check"><input type="checkbox" class="fp-addr4"> 4-Byte Addr</label>
+                                </div>
+                            </div>
+
+                            <div class="fp-card">
+                                <div class="fp-card-title">Memory Operations</div>
+                                <div class="fp-range-row">
+                                    <select class="compact-select fp-range-mode">
+                                        <option value="full" selected>Full Chip / File</option>
+                                        <option value="custom">Custom Range</option>
+                                    </select>
+                                    <span class="ctrl-label">Start</span>
+                                    <input type="text" class="cmd-input fp-start-addr" value="0x000000" disabled>
+                                    <span class="ctrl-label">Len</span>
+                                    <input type="text" class="cmd-input fp-length" value="0x10000" disabled>
+                                </div>
+
+                                <div class="fp-drop-zone">
+                                    <input type="file" class="fp-file-input" style="display:none;">
+                                    <div class="fp-drop-title">Drop .BIN image here or click to browse</div>
+                                    <div class="fp-file-info">No .bin loaded</div>
+                                </div>
+
+                                <div class="fp-opts-row">
+                                    <label class="fp-check"><input type="checkbox" class="fp-auto-erase" checked> Auto-Erase before write</label>
+                                    <label class="fp-check"><input type="checkbox" class="fp-verify-after" checked> Verify after write</label>
+                                </div>
+
+                                <div class="fp-btn-row">
+                                    <button class="action-btn outline fp-btn-read">Read / Dump</button>
+                                    <button class="action-btn outline fp-btn-write">Write .BIN</button>
+                                    <button class="action-btn outline fp-btn-verify">Verify</button>
+                                    <button class="action-btn outline fp-btn-blank">Blank Check</button>
+                                </div>
+
+                                <div class="fp-btn-row">
+                                    <button class="action-btn outline fp-btn-save-bin">Save .BIN</button>
+                                    <button class="action-btn outline fp-btn-save-hex">Save .HEX</button>
+                                    <div style="flex:1;"></div>
+                                    <button class="action-btn outline fp-btn-erase-4k" title="Erase 4 KiB sector at Start Addr">Erase 4K</button>
+                                    <button class="action-btn outline fp-btn-erase-64k" title="Erase 64 KiB block at Start Addr">Erase 64K</button>
+                                    <button class="action-btn outline fp-btn-erase-range" title="Erase selected range">Erase Range</button>
+                                    <button class="action-btn outline fp-btn-danger fp-btn-erase-chip">Chip Erase</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- TAB 2: Hex Viewer -->
+                    <div class="flash-tab-panel" data-tab="hex">
+                        <div class="fp-hex-toolbar">
+                            <div class="segmented-control fp-hex-src-group">
+                                <button class="sub-btn fp-hex-src-btn active" data-src="chip">Live Chip</button>
+                                <button class="sub-btn fp-hex-src-btn" data-src="buffer">Local Buffer</button>
+                            </div>
+                            <input type="text" class="cmd-input fp-hex-addr" value="0x000000" title="Target address (hex)">
+                            <button class="action-btn outline fp-hex-go">Go</button>
+                            <button class="action-btn outline fp-hex-first" title="First page">|&lt;</button>
+                            <button class="action-btn outline fp-hex-prev" title="Previous 4 KiB page">&lt;</button>
+                            <span class="fp-hex-page-lbl">Empty</span>
+                            <button class="action-btn outline fp-hex-next" title="Next 4 KiB page">&gt;</button>
+                            <button class="action-btn outline fp-hex-last" title="Last page">&gt;|</button>
+                            <button class="action-btn outline fp-hex-reload">Reload</button>
+                        </div>
+                        <div class="fp-hex-toolbar">
+                            <input type="text" class="cmd-input fp-hex-search" placeholder="Search Hex (DE AD BE EF) or ASCII..." style="flex:1;">
+                            <button class="action-btn outline fp-hex-find">Find Next</button>
+                            <button class="action-btn outline fp-hex-patch" disabled>Patch Sector</button>
+                            <button class="action-btn outline fp-hex-discard" disabled>Discard</button>
+                        </div>
+                        <div class="fp-hex-grid terminal-display"></div>
+                        <div class="fp-hex-inspector">Click any byte to inspect or double-click to edit.</div>
+                    </div>
+
+                    <!-- TAB 3: Chip Info & SFDP -->
+                    <div class="flash-tab-panel" data-tab="sfdp">
+                        <div class="fp-sfdp-top">
+                            <span class="fp-card-title" style="margin:0;">JESD216 SFDP Parameters</span>
+                            <button class="action-btn outline fp-btn-sfdp-reload">Re-read SFDP</button>
+                        </div>
+                        <div class="fp-sfdp-summary fp-card"></div>
+                        <pre class="fp-sfdp-dump terminal-display"></pre>
+                    </div>
+
+                    <!-- TAB 4: Status Registers & SPI Debug -->
+                    <div class="flash-tab-panel" data-tab="sr">
+                        <div class="fp-sr-toolbar">
+                            <button class="action-btn outline fp-btn-sr-read">Read SR1-SR3</button>
+                            <button class="action-btn outline fp-btn-sr-unlock">Unlock All (Clear BP + 98h)</button>
+                            <button class="action-btn outline fp-btn-soft-reset">Soft Reset (66h+99h)</button>
+                            <label class="fp-check" style="margin-left:auto;"><input type="checkbox" class="fp-sr-volatile"> Volatile WREN (0x50)</label>
+                        </div>
+                        <div class="fp-sr-grid"></div>
+                        <div class="fp-card fp-dbg-card">
+                            <div class="fp-card-title">Quick SPI Flash Command Debugger</div>
+                            <div class="fp-dbg-presets">
+                                <button class="action-btn outline fp-dbg-preset" data-tx="9F" data-rlen="6">JEDEC (9F)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="90000000" data-rlen="2">REMS (90)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="4B00000000" data-rlen="8">UID (4B)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="05" data-rlen="1">RDSR1 (05)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="35" data-rlen="1">RDSR2 (35)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="15" data-rlen="1">RDSR3 (15)</button>
+                                <button class="action-btn outline fp-dbg-preset" data-tx="5A00000000" data-rlen="16">SFDP Hdr (5A)</button>
+                            </div>
+                            <div class="fp-dbg-row">
+                                <span class="ctrl-label">TX Hex</span>
+                                <input type="text" class="cmd-input fp-dbg-tx" placeholder="9F" value="9F" style="flex:1;">
+                                <span class="ctrl-label">RX Len</span>
+                                <input type="number" class="cmd-input fp-dbg-rlen" value="3" min="0" max="256" style="width:68px;">
+                                <button class="action-btn outline fp-dbg-send">Send</button>
+                            </div>
+                            <div class="fp-dbg-log terminal-display"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="flash-footer">
+                    <div class="fp-prog-row">
+                        <div class="fp-prog-track"><div class="fp-prog-fill"></div></div>
+                        <span class="fp-prog-text">Idle</span>
+                        <span class="fp-prog-speed"></span>
+                        <button class="action-btn outline fp-btn-danger fp-btn-cancel" disabled>Cancel</button>
+                    </div>
+                    <div class="fp-log-box"></div>
+                </div>
+            </div>
+        </div>
     </div>
 
     <template id="pin-card-template">
@@ -940,6 +1151,7 @@
     </template>
 
     <script src="winbox.js"></script>
+    <script src="flash.js"></script>
     <script src="app.js"></script>
 </body>
 </html>
