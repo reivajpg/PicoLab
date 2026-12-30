@@ -885,6 +885,12 @@
         <div id="template-flash" class="app-content">
             <div class="flash-layout">
                 <div class="flash-top-bar">
+                    <div class="segmented-control flash-ch-selector" title="Select SPI Flash Channel (shared SPI0, independent CS/clock/mode)">
+                        <button class="sub-btn flash-ch-btn active" data-ch="0"><span class="fp-ch-dot"></span>CH0</button>
+                        <button class="sub-btn flash-ch-btn" data-ch="1"><span class="fp-ch-dot"></span>CH1</button>
+                        <button class="sub-btn flash-ch-btn" data-ch="2"><span class="fp-ch-dot"></span>CH2</button>
+                        <button class="sub-btn flash-ch-btn" data-ch="3"><span class="fp-ch-dot"></span>CH3</button>
+                    </div>
                     <button class="action-btn outline flash-btn-probe">Probe Chip</button>
                     <select class="compact-select flash-baud" title="SPI Clock Frequency">
                         <option value="100000">100 kHz</option>
@@ -972,10 +978,14 @@
                                         <option value="full" selected>Full Chip / File</option>
                                         <option value="custom">Custom Range</option>
                                     </select>
-                                    <span class="ctrl-label">Start</span>
-                                    <input type="text" class="cmd-input fp-start-addr" value="0x000000" disabled>
-                                    <span class="ctrl-label">Len</span>
-                                    <input type="text" class="cmd-input fp-length" value="0x10000" disabled>
+                                    <span class="fp-field-pair">
+                                        <span class="ctrl-label">Start</span>
+                                        <input type="text" class="cmd-input fp-start-addr" value="0x000000" disabled>
+                                    </span>
+                                    <span class="fp-field-pair">
+                                        <span class="ctrl-label">Len</span>
+                                        <input type="text" class="cmd-input fp-length" value="0x10000" disabled>
+                                    </span>
                                 </div>
 
                                 <div class="fp-drop-zone">

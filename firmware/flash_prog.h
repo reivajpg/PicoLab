@@ -14,6 +14,7 @@
 #include "lwip/pbuf.h"
 
 #define FLASH_PROG_MAX_CHUNK 4096u
+#define FLASH_PROG_NUM_CHANNELS 4u
 
 /**
  * Optional board callback used when the user selects a managed digital pin

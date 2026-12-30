@@ -324,48 +324,33 @@
         };
     }
 
-    // Built-in virtual W25Q128JV simulator (16 MiB sparse backing with authentic SFDP)
-    function createSimulatedFlash() {
-        const SIZE = 16 * 1024 * 1024;
-        const pages = new Map(); // 4KB sector index -> Uint8Array(4096)
-        let sr1 = 0x00, sr2 = 0x02, sr3 = 0x60;
+    // Built-in multi-channel virtual SPI flash simulator:
+    // CH0 = Winbond W25Q128JV (16 MiB), CH1 = Macronix MX25L8006E (1 MiB), CH2/CH3 = empty
+    function createSimChip(spec) {
+        if (!spec) return null;
+        const SIZE = spec.size;
+        const pages = new Map();
+        let sr1 = spec.sr1 || 0x00, sr2 = spec.sr2 || 0x00, sr3 = spec.sr3 || 0x00;
 
-        // Seed sector 0 with realistic demo firmware header + ASCII banner
         const s0 = new Uint8Array(4096).fill(0xFF);
-        const banner = new TextEncoder().encode('PICOLAB-SIM-W25Q128JV\x00Demo SPI NOR Flash Image v1.0\x00');
-        s0.set([0x7F, 0x45, 0x4C, 0x46, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF], 0);
+        const banner = new TextEncoder().encode(spec.banner);
+        s0.set(spec.magic, 0);
         s0.set(banner, 0x20);
-        for (let i = 0; i < 128; i++) s0[0x100 + i] = i;
+        for (let i = 0; i < 128; i++) s0[0x100 + i] = (i + spec.seed) & 0xFF;
         pages.set(0, s0);
 
-        // Authentic W25Q128JV JESD216B SFDP 256-byte table
         const sfdp = new Uint8Array(256).fill(0xFF);
-        // Header: 'SFDP', rev 1.6, NPH=0 (1 header), access 0xFF
-        sfdp.set([0x53, 0x46, 0x44, 0x50, 0x06, 0x01, 0x00, 0xFF], 0);
-        // Param header 0: ID=0xFF00 (JEDEC BFPT), rev 1.6, 16 DWORDS, ptr=0x000080
-        sfdp.set([0x00, 0x06, 0x01, 0x10, 0x80, 0x00, 0x00, 0xFF], 8);
-        // BFPT at 0x80 (16 DWORDS)
-        const bfptDw = [
-            0xFFF120E5, // DW1: 4KB erase 0x20, 3B addr, 1-1-2/1-2-2/1-1-4/1-4-4
-            0x07FFFFFF, // DW2: 128 Mbit = 16 MiB
-            0x6B08EB44, // DW3
-            0xBB043B08, // DW4
-            0xFFFFFFFE, // DW5
-            0x0000FFFF, // DW6
-            0xEB40FFFF, // DW7
-            0x520F200C, // DW8: Type1 4KB (0x20), Type2 32KB (0x52)
-            0x0000D810, // DW9: Type3 64KB (0xD8)
-            0x244A2400, // DW10
-            0xC9018281, // DW11: 256B page (exp=8 -> 0x80)
-            0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
-        ];
-        bfptDw.forEach((dw, idx) => {
-            const p = 0x80 + idx * 4;
-            sfdp[p] = dw & 0xFF;
-            sfdp[p + 1] = (dw >>> 8) & 0xFF;
-            sfdp[p + 2] = (dw >>> 16) & 0xFF;
-            sfdp[p + 3] = (dw >>> 24) & 0xFF;
-        });
+        if (spec.sfdpDw) {
+            sfdp.set([0x53, 0x46, 0x44, 0x50, 0x06, 0x01, 0x00, 0xFF], 0);
+            sfdp.set([0x00, 0x06, 0x01, spec.sfdpDw.length, 0x80, 0x00, 0x00, 0xFF], 8);
+            spec.sfdpDw.forEach((dw, idx) => {
+                const p = 0x80 + idx * 4;
+                sfdp[p] = dw & 0xFF;
+                sfdp[p + 1] = (dw >>> 8) & 0xFF;
+                sfdp[p + 2] = (dw >>> 16) & 0xFF;
+                sfdp[p + 3] = (dw >>> 24) & 0xFF;
+            });
+        }
 
         function read(addr, len) {
             const out = new Uint8Array(len).fill(0xFF);
@@ -386,7 +371,6 @@
                     sec = new Uint8Array(4096).fill(0xFF);
                     pages.set(idx, sec);
                 }
-                // NOR flash programming only clears bits (1 -> 0)
                 sec[a & 0xFFF] &= data[i];
             }
         }
@@ -398,54 +382,136 @@
             }
             const span = type === 'block64' ? 65536 : (type === 'block32' ? 32768 : 4096);
             const base = addr & ~(span - 1);
-            for (let a = base; a < base + span; a += 4096) {
-                pages.delete(a >>> 12);
-            }
+            for (let a = base; a < base + span; a += 4096) pages.delete(a >>> 12);
         }
 
         return {
+            spec,
+            sfdp,
+            get sr1() { return sr1; },
+            set sr1(v) { sr1 = v; },
+            get sr2() { return sr2; },
+            set sr2(v) { sr2 = v; },
+            get sr3() { return sr3; },
+            set sr3(v) { sr3 = v; },
+            read,
+            write,
+            erase
+        };
+    }
+
+    function createSimulatedFlash(getCh) {
+        const chCfgs = [
+            { ch: 0, cs_idx: -1, cs_gpio: 1, baud: 4000000, mode: 0 },
+            { ch: 1, cs_idx: 0, cs_gpio: 14, baud: 4000000, mode: 0 },
+            { ch: 2, cs_idx: 1, cs_gpio: 11, baud: 4000000, mode: 0 },
+            { ch: 3, cs_idx: 2, cs_gpio: 12, baud: 4000000, mode: 0 }
+        ];
+        const chips = [
+            createSimChip({
+                mfr: 0xEF, type: 0x40, cap: 0x18, jedec: 'EF4018000000', rems: 'EF17', esig: 0x17,
+                uid: 'E6605838834B2E29', size: 16 * 1024 * 1024, sr1: 0x00, sr2: 0x02, sr3: 0x60,
+                magic: [0x7F, 0x45, 0x4C, 0x46, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF],
+                banner: 'PICOLAB-SIM-CH0-W25Q128JV\x00Demo SPI NOR Flash 16MiB\x00',
+                seed: 0,
+                sfdpDw: [
+                    0xFFF120E5, 0x07FFFFFF, 0x6B08EB44, 0xBB043B08,
+                    0xFFFFFFFE, 0x0000FFFF, 0xEB40FFFF, 0x520F200C,
+                    0x0000D810, 0x244A2400, 0xC9018281, 0x00000000,
+                    0x00000000, 0x00000000, 0x00000000, 0x00000000
+                ]
+            }),
+            createSimChip({
+                mfr: 0xC2, type: 0x20, cap: 0x14, jedec: 'C22014000000', rems: 'C213', esig: 0x13,
+                uid: '0011223344556677', size: 1 * 1024 * 1024, sr1: 0x00, sr2: 0x00, sr3: 0x00,
+                magic: [0xAA, 0x55, 0x01, 0x00, 0x4D, 0x58, 0x32, 0x35, 0x4C, 0x38, 0x30, 0x30, 0x36, 0x45, 0x00, 0x00],
+                banner: 'PICOLAB-SIM-CH1-MX25L8006E\x00Secondary 1MiB Flash\x00',
+                seed: 0x40,
+                sfdpDw: [
+                    0xFFF120E5, 0x007FFFFF, 0x00000000, 0x00003B08,
+                    0xFFFFFFFE, 0x0000FFFF, 0x0000FFFF, 0x520F200C,
+                    0x0000D810, 0x00000000, 0x00000080, 0x00000000
+                ]
+            }),
+            null,
+            null
+        ];
+
+        const curCh = () => {
+            const c = getCh ? getCh() : 0;
+            return (c >= 0 && c < chips.length) ? c : 0;
+        };
+        const curChip = () => chips[curCh()];
+
+        return {
             async info() {
-                return { ok: true, sck: 2, mosi: 3, miso: 0, default_cs: 1, cs_idx: -1, baud: 4000000, actual_baud: 4000000, mode: 0, max_chunk: 4096 };
+                return { ok: true, sck: 2, mosi: 3, miso: 0, default_cs: 1, active_ch: curCh(), num_ch: 4, max_chunk: 4096, channels: chCfgs };
             },
             async setup(baud, mode, cs) {
-                return { ok: true, baud, actual_baud: baud, mode, cs_idx: cs, cs_gpio: 1 };
+                const ch = curCh();
+                chCfgs[ch].baud = baud;
+                chCfgs[ch].mode = mode;
+                chCfgs[ch].cs_idx = cs;
+                return { ok: true, ch, baud, actual_baud: baud, mode, cs_idx: cs, cs_gpio: chCfgs[ch].cs_gpio };
             },
             async id() {
+                const ch = curCh();
+                const dev = curChip();
+                if (!dev) {
+                    return {
+                        ok: true, ch, detected: false, mfr: 0xFF, type: 0xFF, cap: 0xFF,
+                        jedec: 'FFFFFFFFFFFF', rems: 'FFFF', esig: 0xFF, uid: 'FFFFFFFFFFFFFFFF',
+                        sr1: 0xFF, sr2: 0xFF, sr3: 0xFF, baud: chCfgs[ch].baud, cs_gpio: chCfgs[ch].cs_gpio
+                    };
+                }
+                const s = dev.spec;
                 return {
-                    ok: true, detected: true, mfr: 0xEF, type: 0x40, cap: 0x18,
-                    jedec: 'EF4018000000', rems: 'EF17', esig: 0x17, uid: 'E6605838834B2E29',
-                    sr1, sr2, sr3, baud: 8000000, cs_gpio: 1
+                    ok: true, ch, detected: true, mfr: s.mfr, type: s.type, cap: s.cap,
+                    jedec: s.jedec, rems: s.rems, esig: s.esig, uid: s.uid,
+                    sr1: dev.sr1, sr2: dev.sr2, sr3: dev.sr3, baud: chCfgs[ch].baud, cs_gpio: chCfgs[ch].cs_gpio
                 };
             },
             async sfdp() {
-                return { ok: true, valid: true, addr: 0, len: sfdp.length, data: bytesToHex(sfdp) };
+                const dev = curChip();
+                if (!dev) return { ok: true, valid: false, addr: 0, len: 256, data: 'FF'.repeat(256) };
+                return { ok: true, valid: true, addr: 0, len: dev.sfdp.length, data: bytesToHex(dev.sfdp) };
             },
             async sr() {
-                return { ok: true, sr1, sr2, sr3, busy: false, wel: !!(sr1 & 2) };
+                const dev = curChip();
+                if (!dev) return { ok: true, sr1: 0xFF, sr2: 0xFF, sr3: 0xFF, busy: false, wel: false };
+                return { ok: true, sr1: dev.sr1, sr2: dev.sr2, sr3: dev.sr3, busy: false, wel: !!(dev.sr1 & 2) };
             },
             async srWrite(reg, val) {
-                if (reg === 1) sr1 = val & 0xFC;
-                if (reg === 2) sr2 = val & 0x7F;
-                if (reg === 3) sr3 = val & 0xFE;
-                return { ok: true, sr1, sr2, sr3 };
+                const dev = curChip();
+                if (!dev) return { ok: false, err: 'no chip on channel' };
+                if (reg === 1) dev.sr1 = val & 0xFC;
+                if (reg === 2) dev.sr2 = val & 0x7F;
+                if (reg === 3) dev.sr3 = val & 0xFE;
+                return { ok: true, sr1: dev.sr1, sr2: dev.sr2, sr3: dev.sr3 };
             },
             async unlock() {
-                sr1 &= ~0x7C;
-                return { ok: true, sr1, sr2, sr3 };
+                const dev = curChip();
+                if (!dev) return { ok: false, err: 'no chip on channel' };
+                dev.sr1 &= ~0x7C;
+                return { ok: true, sr1: dev.sr1, sr2: dev.sr2, sr3: dev.sr3 };
             },
             async reset() {
-                return { ok: true, msg: 'simulated reset ok' };
+                return { ok: true, msg: `CH${curCh()} simulated reset ok` };
             },
             async read(addr, len) {
-                return read(addr, len);
+                const dev = curChip();
+                return dev ? dev.read(addr, len) : new Uint8Array(len).fill(0xFF);
             },
             async write(addr, bytes, opts) {
-                if (opts && opts.erase) erase('sector', addr);
-                write(addr, bytes);
+                const dev = curChip();
+                if (!dev) return { ok: false, err: 'no chip on channel' };
+                if (opts && opts.erase) dev.erase('sector', addr);
+                dev.write(addr, bytes);
                 return { ok: true, addr, written: bytes.length, pages: Math.ceil(bytes.length / 256) };
             },
             async verify(addr, bytes) {
-                const actual = read(addr, bytes.length);
+                const dev = curChip();
+                const actual = dev ? dev.read(addr, bytes.length) : new Uint8Array(bytes.length).fill(0xFF);
                 for (let i = 0; i < bytes.length; i++) {
                     if (actual[i] !== bytes[i]) {
                         return { ok: true, match: false, checked: bytes.length, diff_addr: addr + i, expected: bytes[i], actual: actual[i] };
@@ -454,11 +520,14 @@
                 return { ok: true, match: true, checked: bytes.length, diff_addr: 0, expected: 0, actual: 0 };
             },
             async erase(type, addr) {
-                erase(type, addr);
+                const dev = curChip();
+                if (!dev) return { ok: false, err: 'no chip on channel' };
+                dev.erase(type, addr);
                 return { ok: true, started: true, type, addr, busy: false };
             },
             async blank(addr, len) {
-                const chunk = read(addr, len);
+                const dev = curChip();
+                const chunk = dev ? dev.read(addr, len) : new Uint8Array(len).fill(0xFF);
                 for (let i = 0; i < chunk.length; i++) {
                     if (chunk[i] !== 0xFF) {
                         return { ok: true, blank: false, scanned: i + 1, first_addr: addr + i, value: chunk[i] };
@@ -467,25 +536,31 @@
                 return { ok: true, blank: true, scanned: len, first_addr: 0, value: 0xFF };
             },
             async crc32(addr, len) {
-                return { ok: true, addr, len, crc32: computeCrc32(read(addr, len)) };
+                const dev = curChip();
+                const chunk = dev ? dev.read(addr, len) : new Uint8Array(len).fill(0xFF);
+                return { ok: true, addr, len, crc32: computeCrc32(chunk) };
             },
             async xfer(txHex, rlen) {
+                const dev = curChip();
                 const tx = hexToBytes(txHex) || new Uint8Array(0);
                 const rx = new Uint8Array(rlen).fill(0xFF);
-                if (tx.length > 0 && tx[0] === 0x9F) rx.set([0xEF, 0x40, 0x18].slice(0, rlen));
-                else if (tx.length > 0 && tx[0] === 0x05 && rlen > 0) rx[0] = sr1;
-                else if (tx.length > 0 && tx[0] === 0x35 && rlen > 0) rx[0] = sr2;
-                else if (tx.length > 0 && tx[0] === 0x15 && rlen > 0) rx[0] = sr3;
-                else if (tx.length >= 4 && tx[0] === 0x03) {
-                    const a = (tx[1] << 16) | (tx[2] << 8) | tx[3];
-                    rx.set(read(a, rlen));
+                if (dev && tx.length > 0) {
+                    if (tx[0] === 0x9F) rx.set([dev.spec.mfr, dev.spec.type, dev.spec.cap].slice(0, rlen));
+                    else if (tx[0] === 0x05 && rlen > 0) rx[0] = dev.sr1;
+                    else if (tx[0] === 0x35 && rlen > 0) rx[0] = dev.sr2;
+                    else if (tx[0] === 0x15 && rlen > 0) rx[0] = dev.sr3;
+                    else if (tx.length >= 4 && tx[0] === 0x03) {
+                        const a = (tx[1] << 16) | (tx[2] << 8) | tx[3];
+                        rx.set(dev.read(a, rlen));
+                    }
                 }
                 return { ok: true, tx_len: tx.length, rx_len: rlen, rx: bytesToHex(rx) };
             }
         };
     }
 
-    function createHwTransport() {
+    function createHwTransport(getCh) {
+        const chParam = () => `ch=${getCh ? getCh() : 0}`;
         async function getJson(url, signal) {
             const resp = await fetch(url, { cache: 'no-store', signal });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -493,15 +568,15 @@
         }
         return {
             info: () => getJson('/flash?action=info'),
-            setup: (baud, mode, cs) => getJson(`/flash?action=setup&baud=${baud}&mode=${mode}&cs=${cs}`),
-            id: () => getJson('/flash?action=id'),
-            sfdp: () => getJson('/flash?action=sfdp&addr=0&len=256'),
-            sr: (signal) => getJson('/flash?action=sr', signal),
-            srWrite: (reg, val, vol) => getJson(`/flash?action=sr_write&reg=${reg}&val=${val}&volatile=${vol ? 1 : 0}`),
-            unlock: () => getJson('/flash?action=unlock'),
-            reset: () => getJson('/flash?action=reset'),
+            setup: (baud, mode, cs) => getJson(`/flash?action=setup&${chParam()}&baud=${baud}&mode=${mode}&cs=${cs}`),
+            id: () => getJson(`/flash?action=id&${chParam()}`),
+            sfdp: () => getJson(`/flash?action=sfdp&${chParam()}&addr=0&len=256`),
+            sr: (signal) => getJson(`/flash?action=sr&${chParam()}`, signal),
+            srWrite: (reg, val, vol) => getJson(`/flash?action=sr_write&${chParam()}&reg=${reg}&val=${val}&volatile=${vol ? 1 : 0}`),
+            unlock: () => getJson(`/flash?action=unlock&${chParam()}`),
+            reset: () => getJson(`/flash?action=reset&${chParam()}`),
             async read(addr, len, addr4, signal) {
-                const resp = await fetch(`/flash?action=read&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, { cache: 'no-store', signal });
+                const resp = await fetch(`/flash?action=read&${chParam()}&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, { cache: 'no-store', signal });
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 return new Uint8Array(await resp.arrayBuffer());
             },
@@ -509,7 +584,7 @@
                 const page = (opts && opts.page) || 256;
                 const addr4 = (opts && opts.addr4) ? 1 : 0;
                 const erase = (opts && opts.erase) ? 1 : 0;
-                const resp = await fetch(`/flash_write?addr=0x${(addr >>> 0).toString(16)}&page=${page}&addr4=${addr4}&erase=${erase}`, {
+                const resp = await fetch(`/flash_write?${chParam()}&addr=0x${(addr >>> 0).toString(16)}&page=${page}&addr4=${addr4}&erase=${erase}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
                     body: bytes,
@@ -519,7 +594,7 @@
                 return resp.json();
             },
             async verify(addr, bytes, addr4, signal) {
-                const resp = await fetch(`/flash_verify?addr=0x${(addr >>> 0).toString(16)}&addr4=${addr4 ? 1 : 0}`, {
+                const resp = await fetch(`/flash_verify?${chParam()}&addr=0x${(addr >>> 0).toString(16)}&addr4=${addr4 ? 1 : 0}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
                     body: bytes,
@@ -529,13 +604,13 @@
                 return resp.json();
             },
             erase: (type, addr, addr4, signal) =>
-                getJson(`/flash?action=erase&type=${encodeURIComponent(type)}&addr=${addr >>> 0}&addr4=${addr4 ? 1 : 0}`, signal),
+                getJson(`/flash?action=erase&${chParam()}&type=${encodeURIComponent(type)}&addr=${addr >>> 0}&addr4=${addr4 ? 1 : 0}`, signal),
             blank: (addr, len, addr4, signal) =>
-                getJson(`/flash?action=blank&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, signal),
+                getJson(`/flash?action=blank&${chParam()}&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, signal),
             crc32: (addr, len, addr4, signal) =>
-                getJson(`/flash?action=crc32&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, signal),
+                getJson(`/flash?action=crc32&${chParam()}&addr=${addr >>> 0}&len=${len}&addr4=${addr4 ? 1 : 0}`, signal),
             xfer: (txHex, rlen) =>
-                getJson(`/flash?action=xfer&tx=${encodeURIComponent(txHex)}&rlen=${rlen}`)
+                getJson(`/flash?action=xfer&${chParam()}&tx=${encodeURIComponent(txHex)}&rlen=${rlen}`)
         };
     }
 
@@ -579,13 +654,28 @@
 
     // Main WinBox App Initializer
     function initFlashProgrammer(containerDOM) {
-        const hw = createHwTransport();
-        const sim = createSimulatedFlash();
-        let simMode = (window.location.protocol === 'file:' || window.location.hostname === 'localhost');
+        let activeCh = 0;
+        const hw = createHwTransport(() => activeCh);
+        const sim = createSimulatedFlash(() => activeCh);
+        let simMode = (window.location.protocol === 'file:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
         let activeAbort = null;
         let isBusy = false;
 
         let hwPinInfo = { sck: 2, mosi: 3, miso: 0, default_cs: 1 };
+        const defaultCsPerCh = [-1, 0, 1, 2];
+        const chStates = [0, 1, 2, 3].map(i => ({
+            baud: 4000000,
+            mode: 0,
+            cs: defaultCsPerCh[i],
+            chip: null,
+            sfdpRaw: null,
+            sfdpParsed: null,
+            srValues: [0, 0, 0],
+            overrideSize: '0',
+            overridePage: '0',
+            addr4: false
+        }));
+
         let chip = null;
         let sfdpRaw = null;
         let sfdpParsed = null;
@@ -610,6 +700,7 @@
         const transport = () => (simMode ? sim : hw);
 
         // UI elements
+        const chBtns = $$('.flash-ch-btn');
         const btnProbe = $('.flash-btn-probe');
         const selBaud = $('.flash-baud');
         const selMode = $('.flash-spi-mode');
@@ -775,12 +866,79 @@
             btnHexDiscard.disabled = hexEditedMap.size === 0;
         }
 
+        function saveCurrentChannelState() {
+            const st = chStates[activeCh];
+            st.baud = parseInt(selBaud.value, 10) || 4000000;
+            st.mode = parseInt(selMode.value, 10) || 0;
+            st.cs = parseInt(selCs.value, 10);
+            st.chip = chip;
+            st.sfdpRaw = sfdpRaw;
+            st.sfdpParsed = sfdpParsed;
+            st.srValues = srValues.slice();
+            st.overrideSize = selOverrideSize.value;
+            st.overridePage = selOverridePage.value;
+            st.addr4 = chkAddr4.checked;
+        }
+
+        function updateChannelButtonsUi() {
+            chBtns.forEach(btn => {
+                const idx = parseInt(btn.getAttribute('data-ch'), 10);
+                btn.classList.toggle('active', idx === activeCh);
+                const detected = !!(chStates[idx] && chStates[idx].chip && chStates[idx].chip.detected);
+                btn.classList.toggle('has-chip', detected);
+            });
+        }
+
+        async function selectChannel(newCh, autoProbeIfSim = true) {
+            if (isBusy || newCh === activeCh || newCh < 0 || newCh >= chStates.length) return;
+            saveCurrentChannelState();
+            activeCh = newCh;
+            const st = chStates[activeCh];
+
+            selBaud.value = String(st.baud);
+            selMode.value = String(st.mode);
+            selCs.value = String(st.cs);
+            selOverrideSize.value = st.overrideSize;
+            selOverridePage.value = st.overridePage;
+            chkAddr4.checked = !!st.addr4;
+
+            chip = st.chip;
+            sfdpRaw = st.sfdpRaw;
+            sfdpParsed = st.sfdpParsed;
+            srValues = st.srValues.slice();
+            hexPageBytes = null;
+            hexPageAddr = 0;
+            hexEditedMap.clear();
+            hexDiffAddr = -1;
+
+            updateChannelButtonsUi();
+            updatePinHint();
+            updateChipSummaryUi();
+            renderSfdpView();
+            renderSrView();
+
+            if (simMode && autoProbeIfSim && !chip) {
+                await probeChip();
+            } else {
+                if (chip && chip.detected) {
+                    setProgress(100, `CH${activeCh}: ${chip.mfrName} ${chip.model} (${formatSize(getEffectiveSize())})`, '');
+                } else {
+                    setProgress(0, `CH${activeCh}: ${chip ? 'No SPI flash detected.' : 'Ready — click Probe Chip.'}`, '');
+                }
+                if (hexSource === 'chip' && chip && chip.detected) {
+                    await loadHexPage(0);
+                } else {
+                    renderHexGrid();
+                }
+            }
+        }
+
         function updatePinHint() {
             const csSel = parseInt(selCs.value, 10);
             const csLabel = csSel >= 0 ? `D${csSel + 1}` : `GP${hwPinInfo.default_cs}`;
             pinHint.textContent = simMode
-                ? 'Simulated W25Q128JV (16 MiB) · No hardware required'
-                : `SPI0 · SCK=GP${hwPinInfo.sck} MOSI=GP${hwPinInfo.mosi} MISO=GP${hwPinInfo.miso} CS=${csLabel}`;
+                ? `CH${activeCh} · Simulated (${chip && chip.detected ? chip.model : 'Empty Socket'})`
+                : `CH${activeCh} · SPI0 · SCK=GP${hwPinInfo.sck} MOSI=GP${hwPinInfo.mosi} MISO=GP${hwPinInfo.miso} CS=${csLabel}`;
         }
 
         function updateChipSummaryUi() {
@@ -1156,6 +1314,9 @@
 
                 chip = decodeChipIdentity(idRes, sfdpParsed);
                 chkAddr4.checked = !!chip.addr4;
+                saveCurrentChannelState();
+                updateChannelButtonsUi();
+                updatePinHint();
 
                 updateChipSummaryUi();
                 renderSfdpView();
@@ -1163,14 +1324,18 @@
 
                 if (chip.detected) {
                     const effSize = getEffectiveSize();
-                    setProgress(100, `Detected ${chip.mfrName} ${chip.model} (${formatSize(effSize)})`, `${(idRes.baud / 1e6).toFixed(2)} MHz`);
-                    appendLog(`Detected ${chip.mfrName} ${chip.model} | JEDEC ${chip.jedec.slice(0, 6)} | ${formatSize(effSize)}${sfdpParsed ? ` | SFDP v${sfdpParsed.rev}` : ''}`, 'ok');
+                    setProgress(100, `CH${activeCh}: Detected ${chip.mfrName} ${chip.model} (${formatSize(effSize)})`, `${(idRes.baud / 1e6).toFixed(2)} MHz`);
+                    appendLog(`CH${activeCh}: Detected ${chip.mfrName} ${chip.model} | JEDEC ${chip.jedec.slice(0, 6)} | ${formatSize(effSize)}${sfdpParsed ? ` | SFDP v${sfdpParsed.rev}` : ''}`, 'ok');
                     if (hexSource === 'chip') {
                         await loadHexPage(0);
                     }
                 } else {
-                    setProgress(0, 'No SPI flash detected (JEDEC 00/FF). Check wiring, VCC, and CS pin.');
-                    appendLog(`No chip detected (raw JEDEC=${idRes.jedec.slice(0, 6)}). Verify SCK/MOSI/MISO/CS and power.`, 'warn');
+                    setProgress(0, `CH${activeCh}: No SPI flash detected (JEDEC 00/FF). Check wiring, VCC, and CS pin.`);
+                    appendLog(`CH${activeCh}: No chip detected (raw JEDEC=${idRes.jedec.slice(0, 6)}).`, 'warn');
+                    if (hexSource === 'chip') {
+                        hexPageBytes = null;
+                        renderHexGrid();
+                    }
                 }
             } catch (e) {
                 setProgress(0, `Probe error: ${e.message}`);
@@ -1514,27 +1679,42 @@
             });
         });
 
+        chBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const idx = parseInt(btn.getAttribute('data-ch'), 10);
+                selectChannel(idx, true);
+            });
+        });
+
         btnSim.classList.toggle('active', simMode);
         btnSim.addEventListener('click', () => {
             if (isBusy) return;
             simMode = !simMode;
             btnSim.classList.toggle('active', simMode);
+            chStates.forEach(st => {
+                st.chip = null;
+                st.sfdpRaw = null;
+                st.sfdpParsed = null;
+                st.srValues = [0, 0, 0];
+            });
             chip = null;
             sfdpRaw = null;
             sfdpParsed = null;
             hexPageBytes = null;
+            updateChannelButtonsUi();
             updatePinHint();
             updateChipSummaryUi();
-            appendLog(simMode ? 'Switched to Simulated W25Q128JV mode.' : 'Switched to Hardware SPI0 mode.');
+            appendLog(simMode ? 'Switched to Simulated Multi-Channel mode (CH0: W25Q128JV, CH1: MX25L8006E).' : 'Switched to Hardware SPI0 mode.');
             if (simMode) probeChip();
         });
 
         btnProbe.addEventListener('click', probeChip);
         [selBaud, selMode, selCs].forEach(el => {
             el.addEventListener('change', async () => {
+                saveCurrentChannelState();
                 try {
                     const r = await applySpiConfig();
-                    appendLog(`SPI configured: ${(r.actual_baud / 1e6).toFixed(2)} MHz, Mode ${r.mode}, CS=GP${r.cs_gpio}`);
+                    appendLog(`CH${activeCh} SPI configured: ${(r.actual_baud / 1e6).toFixed(2)} MHz, Mode ${r.mode}, CS=GP${r.cs_gpio}`);
                 } catch (e) {
                     appendLog(`SPI setup error: ${e.message}`, 'err');
                 }
@@ -1779,10 +1959,23 @@
                 hwPinInfo = info;
                 const defaultOpt = selCs.querySelector('option[value="-1"]');
                 if (defaultOpt) defaultOpt.textContent = `SPI CS (GP${info.default_cs})`;
+                if (Array.isArray(info.channels)) {
+                    info.channels.forEach((c, idx) => {
+                        if (chStates[idx]) {
+                            chStates[idx].cs = c.cs_idx;
+                            chStates[idx].baud = c.baud;
+                            chStates[idx].mode = c.mode;
+                        }
+                    });
+                    selBaud.value = String(chStates[activeCh].baud);
+                    selMode.value = String(chStates[activeCh].mode);
+                    selCs.value = String(chStates[activeCh].cs);
+                }
                 updatePinHint();
             }
         }).catch(() => updatePinHint());
 
+        updateChannelButtonsUi();
         updateChipSummaryUi();
         updateFileInfoUi();
         renderSrView();

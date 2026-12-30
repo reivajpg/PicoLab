@@ -70,12 +70,22 @@ static uint8_t s_http_buf[FLASH_BUF_TOTAL_SIZE];
 static const char *s_resp_ptr = NULL;
 static size_t s_resp_len = 0;
 
-/* Runtime SPI configuration */
-static uint32_t s_baud_hz = FLASH_DEFAULT_BAUD_HZ;
-static uint32_t s_actual_baud_hz = 0;
-static uint8_t s_spi_mode = 0;       /* 0 or 3 */
-static int8_t s_cs_managed_idx = -1; /* -1 = dedicated PICOLAB_SPI_DEFAULT_CS_PIN, 0..7 = D1..D8 */
-static bool s_spi_ready = false;
+/* Runtime per-channel SPI configuration (CH0..CH3 sharing SPI0 with independent CS/clock/mode) */
+typedef struct {
+    uint32_t baud_hz;
+    uint32_t actual_baud_hz;
+    uint8_t spi_mode;        /* 0 or 3 */
+    int8_t cs_managed_idx;   /* -1 = dedicated PICOLAB_SPI_DEFAULT_CS_PIN, 0..7 = D1..D8 */
+    bool configured;
+} flash_channel_cfg_t;
+
+static flash_channel_cfg_t s_channels[FLASH_PROG_NUM_CHANNELS] = {
+    { FLASH_DEFAULT_BAUD_HZ, 0, 0, -1, false }, /* CH0: dedicated SPI CS */
+    { FLASH_DEFAULT_BAUD_HZ, 0, 0,  0, false }, /* CH1: D1 */
+    { FLASH_DEFAULT_BAUD_HZ, 0, 0,  1, false }, /* CH2: D2 */
+    { FLASH_DEFAULT_BAUD_HZ, 0, 0,  2, false }  /* CH3: D3 */
+};
+static uint8_t s_active_ch = 0;
 static flash_cs_dir_cb_t s_cs_dir_cb = NULL;
 
 /* Active binary HTTP POST state */
@@ -87,6 +97,7 @@ typedef enum {
 
 static void *s_post_conn = NULL;
 static flash_post_mode_t s_post_mode = FLASH_POST_NONE;
+static uint8_t s_post_ch = 0;
 static uint32_t s_post_addr = 0;
 static uint16_t s_post_page_size = 256;
 static bool s_post_addr4 = false;
@@ -99,21 +110,41 @@ static bool s_post_overflow = false;
 /* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
 
-static uint8_t flash_active_cs_gpio(void) {
-    if (s_cs_managed_idx >= 0 && s_cs_managed_idx < PICOLAB_NUM_DIGITAL_PINS) {
-        return PICOLAB_MANAGED_PINS[s_cs_managed_idx];
+static uint8_t flash_clamp_ch(int ch) {
+    if (ch < 0 || ch >= (int)FLASH_PROG_NUM_CHANNELS) return s_active_ch;
+    return (uint8_t)ch;
+}
+
+static uint8_t flash_channel_cs_gpio(uint8_t ch) {
+    int8_t idx = s_channels[ch].cs_managed_idx;
+    if (idx >= 0 && idx < PICOLAB_NUM_DIGITAL_PINS) {
+        return PICOLAB_MANAGED_PINS[idx];
     }
     return PICOLAB_SPI_DEFAULT_CS_PIN;
 }
 
-static void flash_cs_init_high(void) {
-    uint8_t cs = flash_active_cs_gpio();
+static uint8_t flash_active_cs_gpio(void) {
+    return flash_channel_cs_gpio(s_active_ch);
+}
+
+static void flash_cs_drive_high_for(uint8_t ch) {
+    uint8_t cs = flash_channel_cs_gpio(ch);
+    int8_t idx = s_channels[ch].cs_managed_idx;
     gpio_init(cs);
     gpio_set_dir(cs, GPIO_OUT);
-    if (s_cs_managed_idx >= 0 && s_cs_dir_cb != NULL) {
-        s_cs_dir_cb(s_cs_managed_idx, true);
+    if (idx >= 0 && s_cs_dir_cb != NULL) {
+        s_cs_dir_cb(idx, true);
     }
     gpio_put(cs, 1);
+}
+
+static void flash_cs_init_high(void) {
+    /* Keep all configured channels' CS pins HIGH so idle chips stay tri-stated */
+    for (uint8_t i = 0; i < FLASH_PROG_NUM_CHANNELS; i++) {
+        if (s_channels[i].configured || i == s_active_ch) {
+            flash_cs_drive_high_for(i);
+        }
+    }
 }
 
 static inline void flash_cs_select(void) {
@@ -124,19 +155,22 @@ static inline void flash_cs_deselect(void) {
     gpio_put(flash_active_cs_gpio(), 1);
 }
 
-static void flash_spi_configure(uint32_t baud_hz, uint8_t mode, int8_t cs_idx) {
+static void flash_spi_configure(uint8_t ch, uint32_t baud_hz, uint8_t mode, int8_t cs_idx) {
+    ch = flash_clamp_ch(ch);
     if (baud_hz < FLASH_MIN_BAUD_HZ) baud_hz = FLASH_MIN_BAUD_HZ;
     if (baud_hz > FLASH_MAX_BAUD_HZ) baud_hz = FLASH_MAX_BAUD_HZ;
     if (mode != 0 && mode != 3) mode = 0;
     if (cs_idx < -1 || cs_idx >= PICOLAB_NUM_DIGITAL_PINS) cs_idx = -1;
 
-    s_baud_hz = baud_hz;
-    s_spi_mode = mode;
-    s_cs_managed_idx = cs_idx;
+    s_active_ch = ch;
+    flash_channel_cfg_t *cfg = &s_channels[ch];
+    cfg->baud_hz = baud_hz;
+    cfg->spi_mode = mode;
+    cfg->cs_managed_idx = cs_idx;
 
-    s_actual_baud_hz = spi_init(PICOLAB_SPI_ID, s_baud_hz);
-    spi_cpol_t cpol = (s_spi_mode == 3) ? SPI_CPOL_1 : SPI_CPOL_0;
-    spi_cpha_t cpha = (s_spi_mode == 3) ? SPI_CPHA_1 : SPI_CPHA_0;
+    cfg->actual_baud_hz = spi_init(PICOLAB_SPI_ID, cfg->baud_hz);
+    spi_cpol_t cpol = (cfg->spi_mode == 3) ? SPI_CPOL_1 : SPI_CPOL_0;
+    spi_cpha_t cpha = (cfg->spi_mode == 3) ? SPI_CPHA_1 : SPI_CPHA_0;
     spi_set_format(PICOLAB_SPI_ID, 8, cpol, cpha, SPI_MSB_FIRST);
 
     gpio_set_function(PICOLAB_SPI_SCK_PIN, GPIO_FUNC_SPI);
@@ -144,18 +178,20 @@ static void flash_spi_configure(uint32_t baud_hz, uint8_t mode, int8_t cs_idx) {
     gpio_set_function(PICOLAB_SPI_MISO_PIN, GPIO_FUNC_SPI);
     gpio_pull_up(PICOLAB_SPI_MISO_PIN);
 
+    cfg->configured = true;
     flash_cs_init_high();
-    s_spi_ready = true;
 }
 
-static void flash_ensure_spi(void) {
-    if (!s_spi_ready) {
-        flash_spi_configure(s_baud_hz, s_spi_mode, s_cs_managed_idx);
+static void flash_ensure_spi(uint8_t ch) {
+    s_active_ch = flash_clamp_ch(ch);
+    flash_channel_cfg_t *cfg = &s_channels[s_active_ch];
+    if (!cfg->configured) {
+        flash_spi_configure(s_active_ch, cfg->baud_hz, cfg->spi_mode, cfg->cs_managed_idx);
     } else {
-        /* Re-assert SPI format/pins in case SPI Master changed baud or GPIO Control touched CS */
-        s_actual_baud_hz = spi_set_baudrate(PICOLAB_SPI_ID, s_baud_hz);
-        spi_cpol_t cpol = (s_spi_mode == 3) ? SPI_CPOL_1 : SPI_CPOL_0;
-        spi_cpha_t cpha = (s_spi_mode == 3) ? SPI_CPHA_1 : SPI_CPHA_0;
+        /* Re-assert SPI format/pins in case SPI Master changed baud or another channel was active */
+        cfg->actual_baud_hz = spi_set_baudrate(PICOLAB_SPI_ID, cfg->baud_hz);
+        spi_cpol_t cpol = (cfg->spi_mode == 3) ? SPI_CPOL_1 : SPI_CPOL_0;
+        spi_cpha_t cpha = (cfg->spi_mode == 3) ? SPI_CPHA_1 : SPI_CPHA_0;
         spi_set_format(PICOLAB_SPI_ID, 8, cpol, cpha, SPI_MSB_FIRST);
         gpio_set_function(PICOLAB_SPI_SCK_PIN, GPIO_FUNC_SPI);
         gpio_set_function(PICOLAB_SPI_MOSI_PIN, GPIO_FUNC_SPI);
@@ -488,40 +524,58 @@ const char *flash_prog_cgi_handler(int iIndex, int iNumParams, char *pcParam[], 
         return "/flash_res";
     }
 
+    uint8_t ch = flash_clamp_ch(parse_int(cgi_param(iNumParams, pcParam, pcValue, "ch"), s_active_ch));
+
     if (strcmp(action, "info") == 0) {
-        flash_set_json(
+        char *body = (char *)(s_http_buf + FLASH_HTTP_HDR_RESERVE);
+        int pos = snprintf(
+            body, FLASH_PROG_MAX_CHUNK,
             "{\"ok\":true,\"sck\":%u,\"mosi\":%u,\"miso\":%u,\"default_cs\":%u,"
-            "\"cs_idx\":%d,\"baud\":%lu,\"actual_baud\":%lu,\"mode\":%u,\"max_chunk\":%u}",
+            "\"active_ch\":%u,\"num_ch\":%u,\"max_chunk\":%u,\"channels\":[",
             (unsigned)PICOLAB_SPI_SCK_PIN,
             (unsigned)PICOLAB_SPI_MOSI_PIN,
             (unsigned)PICOLAB_SPI_MISO_PIN,
             (unsigned)PICOLAB_SPI_DEFAULT_CS_PIN,
-            (int)s_cs_managed_idx,
-            (unsigned long)s_baud_hz,
-            (unsigned long)(s_actual_baud_hz ? s_actual_baud_hz : s_baud_hz),
-            (unsigned)s_spi_mode,
+            (unsigned)s_active_ch,
+            (unsigned)FLASH_PROG_NUM_CHANNELS,
             (unsigned)FLASH_PROG_MAX_CHUNK
         );
+        for (uint8_t i = 0; i < FLASH_PROG_NUM_CHANNELS && pos > 0 && (size_t)pos < FLASH_PROG_MAX_CHUNK - 96u; i++) {
+            pos += snprintf(
+                body + pos, FLASH_PROG_MAX_CHUNK - (size_t)pos,
+                "%s{\"ch\":%u,\"cs_idx\":%d,\"cs_gpio\":%u,\"baud\":%lu,\"mode\":%u}",
+                (i > 0) ? "," : "",
+                (unsigned)i,
+                (int)s_channels[i].cs_managed_idx,
+                (unsigned)flash_channel_cs_gpio(i),
+                (unsigned long)s_channels[i].baud_hz,
+                (unsigned)s_channels[i].spi_mode
+            );
+        }
+        pos += snprintf(body + pos, FLASH_PROG_MAX_CHUNK - (size_t)pos, "]}");
+        flash_set_response("application/json", (size_t)pos);
         return "/flash_res";
     }
 
     if (strcmp(action, "setup") == 0) {
-        uint32_t baud = parse_u32(cgi_param(iNumParams, pcParam, pcValue, "baud"), s_baud_hz);
-        int mode = parse_int(cgi_param(iNumParams, pcParam, pcValue, "mode"), s_spi_mode);
-        int cs_idx = parse_int(cgi_param(iNumParams, pcParam, pcValue, "cs"), s_cs_managed_idx);
-        flash_spi_configure(baud, (uint8_t)mode, (int8_t)cs_idx);
+        flash_channel_cfg_t *cfg = &s_channels[ch];
+        uint32_t baud = parse_u32(cgi_param(iNumParams, pcParam, pcValue, "baud"), cfg->baud_hz);
+        int mode = parse_int(cgi_param(iNumParams, pcParam, pcValue, "mode"), cfg->spi_mode);
+        int cs_idx = parse_int(cgi_param(iNumParams, pcParam, pcValue, "cs"), cfg->cs_managed_idx);
+        flash_spi_configure(ch, baud, (uint8_t)mode, (int8_t)cs_idx);
         flash_set_json(
-            "{\"ok\":true,\"baud\":%lu,\"actual_baud\":%lu,\"mode\":%u,\"cs_idx\":%d,\"cs_gpio\":%u}",
-            (unsigned long)s_baud_hz,
-            (unsigned long)s_actual_baud_hz,
-            (unsigned)s_spi_mode,
-            (int)s_cs_managed_idx,
+            "{\"ok\":true,\"ch\":%u,\"baud\":%lu,\"actual_baud\":%lu,\"mode\":%u,\"cs_idx\":%d,\"cs_gpio\":%u}",
+            (unsigned)ch,
+            (unsigned long)cfg->baud_hz,
+            (unsigned long)cfg->actual_baud_hz,
+            (unsigned)cfg->spi_mode,
+            (int)cfg->cs_managed_idx,
             (unsigned)flash_active_cs_gpio()
         );
         return "/flash_res";
     }
 
-    flash_ensure_spi();
+    flash_ensure_spi(ch);
 
     if (strcmp(action, "id") == 0) {
         /* Wake chip from deep power-down (ABh + 3 dummy -> 1 electronic signature byte) */
@@ -570,14 +624,15 @@ const char *flash_prog_cgi_handler(int iIndex, int iNumParams, char *pcParam[], 
                        (jedec[0] == 0xFF && jedec[1] == 0xFF && jedec[2] == 0xFF));
 
         flash_set_json(
-            "{\"ok\":true,\"detected\":%s,\"mfr\":%u,\"type\":%u,\"cap\":%u,"
+            "{\"ok\":true,\"ch\":%u,\"detected\":%s,\"mfr\":%u,\"type\":%u,\"cap\":%u,"
             "\"jedec\":\"%s\",\"rems\":\"%s\",\"esig\":%u,\"uid\":\"%s\","
             "\"sr1\":%u,\"sr2\":%u,\"sr3\":%u,\"baud\":%lu,\"cs_gpio\":%u}",
+            (unsigned)s_active_ch,
             valid ? "true" : "false",
             (unsigned)jedec[0], (unsigned)jedec[1], (unsigned)jedec[2],
             jedec_hex, rems_hex, (unsigned)esig, uid_hex,
             (unsigned)sr1, (unsigned)sr2, (unsigned)sr3,
-            (unsigned long)s_actual_baud_hz,
+            (unsigned long)s_channels[s_active_ch].actual_baud_hz,
             (unsigned)flash_active_cs_gpio()
         );
         return "/flash_res";
@@ -860,6 +915,7 @@ bool flash_prog_post_begin(void *connection, const char *uri,
 
     s_post_conn = connection;
     s_post_mode = mode;
+    s_post_ch = flash_clamp_ch((int)post_query_u32(uri, http_request, http_request_len, "ch", s_active_ch));
     s_post_addr = post_query_u32(uri, http_request, http_request_len, "addr", 0);
     s_post_page_size = (uint16_t)post_query_u32(uri, http_request, http_request_len, "page", 256);
     s_post_addr4 = post_query_u32(uri, http_request, http_request_len, "addr4", 0) != 0;
@@ -924,7 +980,7 @@ bool flash_prog_post_finished(void *connection, char *response_uri, size_t respo
         return true;
     }
 
-    flash_ensure_spi();
+    flash_ensure_spi(s_post_ch);
     const uint8_t *payload = s_http_buf + FLASH_HTTP_HDR_RESERVE;
 
     if (mode == FLASH_POST_WRITE) {
@@ -1001,19 +1057,36 @@ static void cli_fmt(flash_cli_print_fn_t print_fn, const char *fmt, ...) {
 
 void flash_prog_cli_cmd(int argc, char *argv[], flash_cli_print_fn_t print_fn) {
     if (argc < 2) {
-        print_fn("Usage: flash <id|status|setup [baud]|read <addr> [len]|erase <sector|block64|chip> [addr]|unlock>\r\n");
+        print_fn("Usage: flash <ch [0-3]|id|status|setup [baud]|read <addr> [len]|erase <sector|block64|chip> [addr]|unlock>\r\n");
+        return;
+    }
+
+    if (strcmp(argv[1], "ch") == 0) {
+        if (argc >= 3) {
+            int req = parse_int(argv[2], -1);
+            if (req < 0 || req >= (int)FLASH_PROG_NUM_CHANNELS) {
+                print_fn("ERR: channel must be 0..3\r\n");
+                return;
+            }
+            s_active_ch = (uint8_t)req;
+        }
+        cli_fmt(print_fn, "Active flash channel: CH%u (CS=GPIO%u, %lu Hz)\r\n",
+                (unsigned)s_active_ch, (unsigned)flash_active_cs_gpio(),
+                (unsigned long)s_channels[s_active_ch].baud_hz);
         return;
     }
 
     if (strcmp(argv[1], "setup") == 0) {
-        uint32_t baud = (argc >= 3) ? parse_u32(argv[2], s_baud_hz) : s_baud_hz;
-        flash_spi_configure(baud, s_spi_mode, s_cs_managed_idx);
-        cli_fmt(print_fn, "Flash SPI configured: %lu Hz (CS=GPIO%u)\r\n",
-                (unsigned long)s_actual_baud_hz, (unsigned)flash_active_cs_gpio());
+        flash_channel_cfg_t *cfg = &s_channels[s_active_ch];
+        uint32_t baud = (argc >= 3) ? parse_u32(argv[2], cfg->baud_hz) : cfg->baud_hz;
+        flash_spi_configure(s_active_ch, baud, cfg->spi_mode, cfg->cs_managed_idx);
+        cli_fmt(print_fn, "Flash CH%u SPI configured: %lu Hz (CS=GPIO%u)\r\n",
+                (unsigned)s_active_ch, (unsigned long)cfg->actual_baud_hz,
+                (unsigned)flash_active_cs_gpio());
         return;
     }
 
-    flash_ensure_spi();
+    flash_ensure_spi(s_active_ch);
 
     if (strcmp(argv[1], "id") == 0) {
         uint8_t cmd = CMD_JEDEC_ID;
@@ -1024,8 +1097,10 @@ void flash_prog_cli_cmd(int argc, char *argv[], flash_cli_print_fn_t print_fn) {
         spi_write_blocking(PICOLAB_SPI_ID, &cmd, 1);
         spi_read_blocking(PICOLAB_SPI_ID, 0x00, jedec, 3);
         flash_cs_deselect();
-        cli_fmt(print_fn, "JEDEC ID: %02X %02X %02X (CS=GPIO%u @ %lu Hz)\r\n",
-                jedec[0], jedec[1], jedec[2], (unsigned)flash_active_cs_gpio(), (unsigned long)s_actual_baud_hz);
+        cli_fmt(print_fn, "CH%u JEDEC ID: %02X %02X %02X (CS=GPIO%u @ %lu Hz)\r\n",
+                (unsigned)s_active_ch, jedec[0], jedec[1], jedec[2],
+                (unsigned)flash_active_cs_gpio(),
+                (unsigned long)s_channels[s_active_ch].actual_baud_hz);
         return;
     }
 

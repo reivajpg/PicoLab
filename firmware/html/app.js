@@ -61,7 +61,7 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
     spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
     servo: { width: '480px', height: '545px', minwidth: 440, minheight: 515, class: ['no-full'] },
-    flash: { width: '860px', height: '620px', minwidth: 780, minheight: 540, class: ['no-full'] }
+    flash: { width: '920px', height: '650px', minwidth: 820, minheight: 580, class: ['no-full'] }
 });
 
 const UI_SETTINGS_STORAGE_KEY = 'picolab-ui-settings';
